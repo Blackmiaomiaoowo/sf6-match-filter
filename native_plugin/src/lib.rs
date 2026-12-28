@@ -305,6 +305,36 @@ extern "system" {
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: u32) -> i32;
 }
 
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdiplusStartup(token: *mut usize, input: *const GdiplusStartupInput, output: *mut c_void) -> i32;
+    fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut c_void) -> i32;
+    fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
+    fn GdipSetSmoothingMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipSetInterpolationMode(graphics: *mut c_void, mode: i32) -> i32;
+    fn GdipLoadImageFromFile(filename: *const u16, image: *mut *mut c_void) -> i32;
+    fn GdipDisposeImage(image: *mut c_void) -> i32;
+    fn GdipDrawImageRectI(graphics: *mut c_void, image: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
+    fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;
+    fn GdipDeleteBrush(brush: *mut c_void) -> i32;
+    fn GdipFillRectangleI(graphics: *mut c_void, brush: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
+    fn GdipCreatePen1(color: u32, width: f32, unit: i32, pen: *mut *mut c_void) -> i32;
+    fn GdipDeletePen(pen: *mut c_void) -> i32;
+    fn GdipDrawRectangleI(graphics: *mut c_void, pen: *mut c_void, x: i32, y: i32, w: i32, h: i32) -> i32;
+}
+
+#[repr(C)]
+struct GdiplusStartupInput {
+    gdiplus_version: u32,
+    debug_event_callback: *const c_void,
+    suppress_background_thread: i32,
+    suppress_external_codecs: i32,
+}
+
+fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
@@ -1012,33 +1042,74 @@ extern "C" fn on_update_behavior() {
 }
 
 // ============================================================================
-// 6. Native Win32 Zero-Flicker Double-Buffered Rounded Neon Opponent Card
+// 6. Native Win32 + GDI+ Wallpaper & Fighter Portrait Opponent Card (Zero-Flicker)
 // ============================================================================
 
-const CARD_W: i32 = 620;
-const CARD_H: i32 = 332;
+const CARD_W: i32 = 780;
+const CARD_H: i32 = 350;
 
-const HEADER_RECT: RECT = RECT { left: 0, top: 0, right: CARD_W, bottom: 52 };
-const BTN_BAN_FIGHTER: RECT = RECT { left: 20, top: 274, right: 208, bottom: 314 };
-const BTN_BAN_PLAYER: RECT = RECT { left: 220, top: 274, right: 400, bottom: 314 };
-const BTN_TOGGLE_MODERN: RECT = RECT { left: 412, top: 274, right: 600, bottom: 314 };
+const HEADER_RECT: RECT = RECT { left: 0, top: 0, right: CARD_W, bottom: 50 };
+const BTN_BAN_FIGHTER: RECT = RECT { left: 226, top: 294, right: 400, bottom: 334 };
+const BTN_BAN_PLAYER: RECT = RECT { left: 412, top: 294, right: 582, bottom: 334 };
+const BTN_TOGGLE_MODERN: RECT = RECT { left: 594, top: 294, right: 762, bottom: 334 };
 
 static G_HOVER_BTN: AtomicI32 = AtomicI32::new(0);
+static mut G_BG_IMAGE: *mut c_void = ptr::null_mut();
+static mut G_PORTRAIT_IMAGE: *mut c_void = ptr::null_mut();
+static mut G_PORTRAIT_FIGHTER_ID: i32 = -1;
 
 fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
-unsafe fn draw_round_box(hdc: HDC, r: &RECT, radius: i32, fill_col: u32, border_col: u32, border_w: i32) {
-    let br = CreateSolidBrush(fill_col);
-    let pen = CreatePen(PS_SOLID, border_w, border_col);
-    let old_br = SelectObject(hdc, br);
-    let old_pen = SelectObject(hdc, pen);
-    RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
-    SelectObject(hdc, old_br);
-    SelectObject(hdc, old_pen);
-    DeleteObject(br);
-    DeleteObject(pen);
+unsafe fn gdip_fill_rect(gp: *mut c_void, x: i32, y: i32, w: i32, h: i32, color: u32) {
+    let mut br: *mut c_void = ptr::null_mut();
+    if GdipCreateSolidFill(color, &mut br) == 0 && !br.is_null() {
+        GdipFillRectangleI(gp, br, x, y, w, h);
+        GdipDeleteBrush(br);
+    }
+}
+
+unsafe fn gdip_draw_rect(gp: *mut c_void, x: i32, y: i32, w: i32, h: i32, color: u32, width: f32) {
+    let mut pen: *mut c_void = ptr::null_mut();
+    if GdipCreatePen1(color, width, 2, &mut pen) == 0 && !pen.is_null() {
+        GdipDrawRectangleI(gp, pen, x, y, w, h);
+        GdipDeletePen(pen);
+    }
+}
+
+unsafe fn ensure_bg_loaded() {
+    if !G_BG_IMAGE.is_null() { return; }
+    let mut p = data_dir();
+    p.push("bg.png");
+    if p.exists() {
+        let w = to_wide(&p.to_string_lossy());
+        let mut img: *mut c_void = ptr::null_mut();
+        if GdipLoadImageFromFile(w.as_ptr(), &mut img) == 0 && !img.is_null() {
+            G_BG_IMAGE = img;
+        }
+    }
+}
+
+unsafe fn ensure_portrait_loaded(fighter_id: i32) {
+    if fighter_id == G_PORTRAIT_FIGHTER_ID { return; }
+    if !G_PORTRAIT_IMAGE.is_null() {
+        GdipDisposeImage(G_PORTRAIT_IMAGE);
+        G_PORTRAIT_IMAGE = ptr::null_mut();
+    }
+    G_PORTRAIT_FIGHTER_ID = fighter_id;
+    if fighter_id <= 0 { return; }
+
+    let mut p = data_dir();
+    p.push("portraits");
+    p.push(format!("{}.png", fighter_id));
+    if p.exists() {
+        let w = to_wide(&p.to_string_lossy());
+        let mut img: *mut c_void = ptr::null_mut();
+        if GdipLoadImageFromFile(w.as_ptr(), &mut img) == 0 && !img.is_null() {
+            G_PORTRAIT_IMAGE = img;
+        }
+    }
 }
 
 unsafe fn draw_text_rect(hdc: HDC, font: HFONT, r: &RECT, color: u32, flags: u32, text: &str) {
@@ -1050,8 +1121,9 @@ unsafe fn draw_text_rect(hdc: HDC, font: HFONT, r: &RECT, color: u32, flags: u32
     SelectObject(hdc, old_f);
 }
 
-unsafe fn draw_info_tile(
+unsafe fn draw_glass_tile(
     hdc: HDC,
+    gp: *mut c_void,
     f_label: HFONT,
     f_value: HFONT,
     r: &RECT,
@@ -1060,21 +1132,22 @@ unsafe fn draw_info_tile(
     value: &str,
     val_col: u32,
 ) {
-    draw_round_box(hdc, r, 12, rgb(28, 24, 46), rgb(64, 52, 98), 1);
-    // Left vertical neon accent bar
-    let bar = RECT { left: r.left + 8, top: r.top + 12, right: r.left + 12, bottom: r.bottom - 12 };
-    let br_bar = CreateSolidBrush(accent);
-    FillRect(hdc, &bar, br_bar);
-    DeleteObject(br_bar);
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    gdip_fill_rect(gp, r.left, r.top, w, h, argb(202, 20, 14, 34));
+    gdip_draw_rect(gp, r.left, r.top, w, h, argb(150, 235, 145, 200), 1.0);
+    // Left neon accent stripe
+    gdip_fill_rect(gp, r.left + 7, r.top + 11, 4, h - 22, accent);
 
-    let r_lbl = RECT { left: r.left + 20, top: r.top + 8, right: r.right - 10, bottom: r.top + 28 };
-    let r_val = RECT { left: r.left + 20, top: r.top + 30, right: r.right - 10, bottom: r.bottom - 8 };
-    draw_text_rect(hdc, f_label, &r_lbl, rgb(160, 155, 190), DT_LEFT | DT_VCENTER | DT_SINGLELINE, label);
+    let r_lbl = RECT { left: r.left + 19, top: r.top + 7, right: r.right - 8, bottom: r.top + 27 };
+    let r_val = RECT { left: r.left + 19, top: r.top + 29, right: r.right - 8, bottom: r.bottom - 7 };
+    draw_text_rect(hdc, f_label, &r_lbl, rgb(215, 195, 225), DT_LEFT | DT_VCENTER | DT_SINGLELINE, label);
     draw_text_rect(hdc, f_value, &r_val, val_col, DT_LEFT | DT_VCENTER | DT_SINGLELINE, value);
 }
 
-unsafe fn draw_button(hdc: HDC, font: HFONT, r: &RECT, bg: u32, border: u32, text: &str) {
-    draw_round_box(hdc, r, 10, bg, border, 1);
+unsafe fn draw_glass_button(hdc: HDC, gp: *mut c_void, font: HFONT, r: &RECT, bg: u32, border: u32, text: &str) {
+    gdip_fill_rect(gp, r.left, r.top, r.right - r.left, r.bottom - r.top, bg);
+    gdip_draw_rect(gp, r.left, r.top, r.right - r.left, r.bottom - r.top, border, 1.2);
     draw_text_rect(hdc, font, r, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE, text);
 }
 
@@ -1082,7 +1155,7 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     unsafe {
         match msg {
             WM_MOUSEACTIVATE => MA_NOACTIVATE,
-            WM_ERASEBKGND => 1, // Zero-flicker: handled in double-buffered WM_PAINT
+            WM_ERASEBKGND => 1,
             WM_TIMER => {
                 let mut should_show = false;
                 let mut dirty = false;
@@ -1181,28 +1254,6 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 let old_bmp = SelectObject(hdc, bmp);
                 SetBkMode(hdc, TRANSPARENT);
 
-                // Outer card background + neon purple border
-                let full = RECT { left: 0, top: 0, right: CARD_W, bottom: CARD_H };
-                draw_round_box(hdc, &full, 18, rgb(17, 14, 28), rgb(168, 85, 247), 2);
-
-                // Header bar
-                let hdr = RECT { left: 2, top: 2, right: CARD_W - 2, bottom: 52 };
-                let br_hdr = CreateSolidBrush(rgb(36, 22, 64));
-                FillRect(hdc, &hdr, br_hdr);
-                DeleteObject(br_hdr);
-                let sep = RECT { left: 2, top: 52, right: CARD_W - 2, bottom: 54 };
-                let br_sep = CreateSolidBrush(rgb(138, 68, 220));
-                FillRect(hdc, &sep, br_sep);
-                DeleteObject(br_sep);
-
-                let font_name = to_wide("Microsoft YaHei UI");
-                let f_title = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-                let f_badge = CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-                let f_label = CreateFontW(-14, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-                let f_value = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-                let f_player = CreateFontW(-16, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-                let f_btn = CreateFontW(-15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-
                 let (snap, is_f_banned, modern_on) = {
                     let guard = G_STATE.lock().unwrap();
                     if let Some(st) = guard.as_ref() {
@@ -1216,111 +1267,183 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     }
                 };
 
-                // Title & status badge pill
-                let r_title = RECT { left: 20, top: 8, right: 410, bottom: 46 };
-                draw_text_rect(hdc, f_title, &r_title, rgb(240, 236, 255), DT_LEFT | DT_VCENTER | DT_SINGLELINE, "SF6 对局战前情报卡");
+                ensure_bg_loaded();
+                ensure_portrait_loaded(snap.fighter_id);
 
-                let badge_r = RECT { left: 430, top: 12, right: CARD_W - 18, bottom: 42 };
-                if snap.auto_declined {
-                    draw_round_box(hdc, &badge_r, 12, rgb(185, 38, 58), rgb(255, 110, 130), 1);
-                    draw_text_rect(hdc, f_badge, &badge_r, rgb(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE, "正在自动拒绝");
-                } else {
-                    draw_round_box(hdc, &badge_r, 12, rgb(28, 110, 72), rgb(80, 225, 150), 1);
-                    draw_text_rect(hdc, f_badge, &badge_r, rgb(235, 255, 245), DT_CENTER | DT_VCENTER | DT_SINGLELINE, "已匹配到对手");
+                let mut gp: *mut c_void = ptr::null_mut();
+                GdipCreateFromHDC(hdc, &mut gp);
+                if !gp.is_null() {
+                    GdipSetSmoothingMode(gp, 4); // SmoothingModeAntiAlias
+                    GdipSetInterpolationMode(gp, 7); // InterpolationModeHighQualityBicubic
+
+                    // 1. User Sakura Kuroneko wallpaper background (or dark fallback)
+                    if !G_BG_IMAGE.is_null() {
+                        GdipDrawImageRectI(gp, G_BG_IMAGE, 0, 0, CARD_W, CARD_H);
+                        // Soft dark translucent veil so text pops crisply while sakura & Kuroneko shine through
+                        gdip_fill_rect(gp, 0, 0, CARD_W, CARD_H, argb(128, 16, 10, 26));
+                    } else {
+                        gdip_fill_rect(gp, 0, 0, CARD_W, CARD_H, argb(255, 17, 14, 28));
+                    }
+
+                    // 2. Frosted dark-violet header bar
+                    gdip_fill_rect(gp, 0, 0, CARD_W, 50, argb(205, 28, 16, 48));
+                    gdip_fill_rect(gp, 0, 50, CARD_W, 2, argb(220, 240, 145, 200));
+
+                    // 3. Left Fighter Portrait Glass Frame (200x268)
+                    let port_x = 16;
+                    let port_y = 64;
+                    let port_w = 196;
+                    let port_h = 270;
+                    gdip_fill_rect(gp, port_x, port_y, port_w, port_h, argb(195, 18, 12, 30));
+                    if !G_PORTRAIT_IMAGE.is_null() {
+                        GdipDrawImageRectI(gp, G_PORTRAIT_IMAGE, port_x + 2, port_y + 2, port_w - 4, port_h - 38);
+                    }
+                    // Bottom name plate inside portrait frame
+                    gdip_fill_rect(gp, port_x + 1, port_y + port_h - 36, port_w - 2, 35, argb(220, 24, 14, 40));
+                    let port_border = if is_f_banned {
+                        argb(240, 255, 85, 105)
+                    } else {
+                        argb(220, 245, 155, 205)
+                    };
+                    gdip_draw_rect(gp, port_x, port_y, port_w, port_h, port_border, 2.0);
                 }
 
-                // 2x2 Info Tiles
-                let tile1 = RECT { left: 20, top: 68, right: 304, bottom: 138 };
-                let tile2 = RECT { left: 316, top: 68, right: 600, bottom: 138 };
-                let tile3 = RECT { left: 20, top: 148, right: 304, bottom: 218 };
-                let tile4 = RECT { left: 316, top: 148, right: 600, bottom: 218 };
+                let font_name = to_wide("Microsoft YaHei UI");
+                let f_title = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_badge = CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_label = CreateFontW(-13, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_value = CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_player = CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_btn = CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
 
-                let f_val = if snap.fighter_id > 0 {
-                    format!("{}{}", fighter_cn_name(snap.fighter_id), if is_f_banned { " [黑名单]" } else { "" })
-                } else {
-                    "读取中...".to_string()
-                };
-                draw_info_tile(
-                    hdc, f_label, f_value, &tile1,
-                    if is_f_banned { rgb(255, 85, 95) } else { rgb(95, 230, 165) },
-                    "对手角色", &f_val,
-                    if is_f_banned { rgb(255, 105, 115) } else { rgb(130, 255, 185) },
+                // Header Title & Status Badge
+                let r_title = RECT { left: 20, top: 6, right: 520, bottom: 44 };
+                draw_text_rect(hdc, f_title, &r_title, rgb(255, 242, 250), DT_LEFT | DT_VCENTER | DT_SINGLELINE, "SF6 对局战前情报卡");
+
+                let badge_r = RECT { left: 586, top: 10, right: CARD_W - 18, bottom: 40 };
+                if !gp.is_null() {
+                    if snap.auto_declined {
+                        gdip_fill_rect(gp, badge_r.left, badge_r.top, badge_r.right - badge_r.left, badge_r.bottom - badge_r.top, argb(230, 195, 38, 62));
+                        gdip_draw_rect(gp, badge_r.left, badge_r.top, badge_r.right - badge_r.left, badge_r.bottom - badge_r.top, argb(255, 255, 130, 150), 1.0);
+                    } else {
+                        gdip_fill_rect(gp, badge_r.left, badge_r.top, badge_r.right - badge_r.left, badge_r.bottom - badge_r.top, argb(225, 28, 128, 82));
+                        gdip_draw_rect(gp, badge_r.left, badge_r.top, badge_r.right - badge_r.left, badge_r.bottom - badge_r.top, argb(255, 110, 240, 175), 1.0);
+                    }
+                }
+                draw_text_rect(
+                    hdc, f_badge, &badge_r, rgb(255, 255, 255),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                    if snap.auto_declined { "正在自动拒绝" } else { "已匹配到对手" },
                 );
 
-                let is_modern = snap.input_type == 1;
-                let c_val = format!("{}{}", input_cn_name(snap.input_type), if is_modern && modern_on { " [拒]" } else { "" });
-                draw_info_tile(
-                    hdc, f_label, f_value, &tile2,
-                    if is_modern { rgb(255, 85, 95) } else { rgb(95, 230, 165) },
-                    "操作模式", &c_val,
-                    if is_modern { rgb(255, 105, 115) } else { rgb(130, 255, 185) },
+                // Portrait Name Plate Text
+                let r_pname = RECT { left: 18, top: 298, right: 210, bottom: 332 };
+                let pname_short = if snap.fighter_id > 0 { fighter_cn_name(snap.fighter_id) } else { "等待对手..." };
+                draw_text_rect(
+                    hdc, f_player, &r_pname,
+                    if is_f_banned { rgb(255, 110, 120) } else { rgb(255, 232, 245) },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE, pname_short,
                 );
 
-                let net_val = format!(
-                    "{} | {}",
-                    interface_cn_name(snap.interface_type),
-                    if snap.is_relayed { "中继" } else { "直连" }
-                );
-                let net_warn = snap.interface_type == 1 || snap.is_relayed;
-                draw_info_tile(
-                    hdc, f_label, f_value, &tile3,
-                    if net_warn { rgb(255, 195, 70) } else { rgb(80, 210, 255) },
-                    &format!("网络状态 ({})", platform_name(snap.platform_id)), &net_val,
-                    if net_warn { rgb(255, 215, 105) } else { rgb(135, 230, 255) },
-                );
+                // Right 2x2 Frosted Info Tiles
+                let tile1 = RECT { left: 226, top: 64, right: 488, bottom: 136 };
+                let tile2 = RECT { left: 500, top: 64, right: 762, bottom: 136 };
+                let tile3 = RECT { left: 226, top: 148, right: 488, bottom: 220 };
+                let tile4 = RECT { left: 500, top: 148, right: 762, bottom: 220 };
 
-                let lp_val = if snap.win_count > 1 {
-                    format!("{} ({}连胜)", snap.lp_text, snap.win_count)
-                } else {
-                    snap.lp_text.clone()
-                };
-                draw_info_tile(
-                    hdc, f_label, f_value, &tile4,
-                    rgb(255, 210, 85),
-                    "段位分 / LP", &lp_val,
-                    rgb(255, 230, 125),
-                );
+                if !gp.is_null() {
+                    let f_val = if snap.fighter_id > 0 {
+                        format!("{}{}", fighter_cn_name(snap.fighter_id), if is_f_banned { " [黑名单]" } else { "" })
+                    } else {
+                        "读取中...".to_string()
+                    };
+                    draw_glass_tile(
+                        hdc, gp, f_label, f_value, &tile1,
+                        if is_f_banned { argb(255, 255, 85, 100) } else { argb(255, 255, 155, 205) },
+                        "对手角色", &f_val,
+                        if is_f_banned { rgb(255, 110, 120) } else { rgb(255, 215, 238) },
+                    );
 
-                // Player Info Bar
-                let p_bar = RECT { left: 20, top: 228, right: 600, bottom: 262 };
-                draw_round_box(hdc, &p_bar, 10, rgb(24, 20, 40), rgb(55, 45, 85), 1);
-                let p_left = RECT { left: 32, top: 228, right: 420, bottom: 262 };
-                let p_right = RECT { left: 420, top: 228, right: 588, bottom: 262 };
-                let p_txt = if !snap.player_name.is_empty() {
-                    format!("玩家昵称：{}", snap.player_name)
-                } else {
-                    "玩家昵称：等待档案包...".to_string()
-                };
-                draw_text_rect(hdc, f_player, &p_left, rgb(225, 222, 245), DT_LEFT | DT_VCENTER | DT_SINGLELINE, &p_txt);
-                let code_txt = if !snap.user_code.is_empty() {
-                    format!("ID: {}", snap.user_code)
-                } else {
-                    "拖动顶部栏可移动".to_string()
-                };
-                draw_text_rect(hdc, f_label, &p_right, rgb(150, 145, 185), DT_RIGHT | DT_VCENTER | DT_SINGLELINE, &code_txt);
+                    let is_modern = snap.input_type == 1;
+                    let c_val = format!("{}{}", input_cn_name(snap.input_type), if is_modern && modern_on { " [拒]" } else { "" });
+                    draw_glass_tile(
+                        hdc, gp, f_label, f_value, &tile2,
+                        if is_modern { argb(255, 255, 85, 100) } else { argb(255, 105, 235, 175) },
+                        "操作模式", &c_val,
+                        if is_modern { rgb(255, 110, 120) } else { rgb(140, 255, 195) },
+                    );
 
-                // Interactive Rounded Buttons with Hover Highlights
-                let hov = G_HOVER_BTN.load(Ordering::Relaxed);
-                let btn1_txt = if is_f_banned { "取消 Ban 该角色" } else { "一键 Ban 该角色" };
-                let btn1_bg = if is_f_banned {
-                    if hov == 1 { rgb(52, 138, 86) } else { rgb(38, 108, 66) }
-                } else {
-                    if hov == 1 { rgb(205, 55, 72) } else { rgb(165, 42, 58) }
-                };
-                draw_button(hdc, f_btn, &BTN_BAN_FIGHTER, btn1_bg, rgb(245, 135, 165), btn1_txt);
+                    let net_val = format!(
+                        "{} | {}",
+                        interface_cn_name(snap.interface_type),
+                        if snap.is_relayed { "中继" } else { "直连" }
+                    );
+                    let net_warn = snap.interface_type == 1 || snap.is_relayed;
+                    draw_glass_tile(
+                        hdc, gp, f_label, f_value, &tile3,
+                        if net_warn { argb(255, 255, 195, 75) } else { argb(255, 95, 215, 255) },
+                        &format!("网络状态 ({})", platform_name(snap.platform_id)), &net_val,
+                        if net_warn { rgb(255, 220, 110) } else { rgb(150, 235, 255) },
+                    );
 
-                let btn2_bg = if hov == 2 { rgb(148, 62, 165) } else { rgb(115, 46, 132) };
-                draw_button(hdc, f_btn, &BTN_BAN_PLAYER, btn2_bg, rgb(215, 140, 255), "一键拉黑该玩家");
+                    let lp_val = if snap.win_count > 1 {
+                        format!("{} ({}连胜)", snap.lp_text, snap.win_count)
+                    } else {
+                        snap.lp_text.clone()
+                    };
+                    draw_glass_tile(
+                        hdc, gp, f_label, f_value, &tile4,
+                        argb(255, 255, 215, 95),
+                        "段位分 / LP", &lp_val,
+                        rgb(255, 235, 135),
+                    );
 
-                let btn3_txt = if modern_on { "自动拒现代：开" } else { "自动拒现代：关" };
-                let btn3_bg = if modern_on {
-                    if hov == 3 { rgb(52, 130, 195) } else { rgb(38, 102, 158) }
-                } else {
-                    if hov == 3 { rgb(95, 92, 112) } else { rgb(68, 66, 82) }
-                };
-                draw_button(hdc, f_btn, &BTN_TOGGLE_MODERN, btn3_bg, rgb(135, 210, 255), btn3_txt);
+                    // Player Info Bar
+                    let p_bar = RECT { left: 226, top: 234, right: 762, bottom: 278 };
+                    gdip_fill_rect(gp, p_bar.left, p_bar.top, p_bar.right - p_bar.left, p_bar.bottom - p_bar.top, argb(205, 20, 14, 34));
+                    gdip_draw_rect(gp, p_bar.left, p_bar.top, p_bar.right - p_bar.left, p_bar.bottom - p_bar.top, argb(140, 225, 145, 200), 1.0);
 
-                // Blit completed offscreen buffer to screen in one atomic step
+                    let p_left = RECT { left: 240, top: 234, right: 575, bottom: 278 };
+                    let p_right = RECT { left: 575, top: 234, right: 750, bottom: 278 };
+                    let p_txt = if !snap.player_name.is_empty() {
+                        format!("玩家昵称：{}", snap.player_name)
+                    } else {
+                        "玩家昵称：等待档案包...".to_string()
+                    };
+                    draw_text_rect(hdc, f_player, &p_left, rgb(245, 235, 250), DT_LEFT | DT_VCENTER | DT_SINGLELINE, &p_txt);
+                    let code_txt = if !snap.user_code.is_empty() {
+                        format!("ID: {}", snap.user_code)
+                    } else {
+                        "拖动顶部栏移动".to_string()
+                    };
+                    draw_text_rect(hdc, f_label, &p_right, rgb(200, 180, 215), DT_RIGHT | DT_VCENTER | DT_SINGLELINE, &code_txt);
+
+                    // Bottom Action Buttons
+                    let hov = G_HOVER_BTN.load(Ordering::Relaxed);
+                    let btn1_txt = if is_f_banned { "取消 Ban 该角色" } else { "一键 Ban 该角色" };
+                    let btn1_bg = if is_f_banned {
+                        if hov == 1 { argb(235, 52, 145, 90) } else { argb(220, 36, 112, 68) }
+                    } else {
+                        if hov == 1 { argb(235, 212, 58, 78) } else { argb(220, 175, 42, 62) }
+                    };
+                    draw_glass_button(hdc, gp, f_btn, &BTN_BAN_FIGHTER, btn1_bg, argb(240, 255, 155, 185), btn1_txt);
+
+                    let btn2_bg = if hov == 2 { argb(235, 158, 65, 175) } else { argb(220, 122, 48, 140) };
+                    draw_glass_button(hdc, gp, f_btn, &BTN_BAN_PLAYER, btn2_bg, argb(240, 235, 155, 255), "一键拉黑该玩家");
+
+                    let btn3_txt = if modern_on { "自动拒现代：开" } else { "自动拒现代：关" };
+                    let btn3_bg = if modern_on {
+                        if hov == 3 { argb(235, 52, 138, 205) } else { argb(220, 38, 108, 165) }
+                    } else {
+                        if hov == 3 { argb(235, 98, 92, 118) } else { argb(220, 68, 64, 84) }
+                    };
+                    draw_glass_button(hdc, gp, f_btn, &BTN_TOGGLE_MODERN, btn3_bg, argb(240, 150, 220, 255), btn3_txt);
+
+                    // Outer sakura-pink neon border
+                    gdip_draw_rect(gp, 1, 1, CARD_W - 2, CARD_H - 2, argb(240, 240, 145, 205), 2.5);
+                    GdipDeleteGraphics(gp);
+                }
+
                 BitBlt(screen_dc, 0, 0, CARD_W, CARD_H, hdc, 0, 0, SRCCOPY);
 
                 DeleteObject(f_title);
@@ -1342,6 +1465,15 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
 
 fn spawn_card_ui_thread() {
     thread::spawn(|| unsafe {
+        let mut gdip_token: usize = 0;
+        let gdip_in = GdiplusStartupInput {
+            gdiplus_version: 1,
+            debug_event_callback: ptr::null(),
+            suppress_background_thread: 0,
+            suppress_external_codecs: 0,
+        };
+        GdiplusStartup(&mut gdip_token, &gdip_in, ptr::null_mut());
+
         let hinst = GetModuleHandleW(ptr::null());
         let cls_name = to_wide("SF6OpponentCardOverlayClass");
         let wnd_name = to_wide("SF6 Opponent Card");
@@ -1363,7 +1495,7 @@ fn spawn_card_ui_thread() {
 
         let screen_w = GetSystemMetrics(0);
         let x = ((screen_w - CARD_W) / 2).max(40);
-        let y = 56;
+        let y = 52;
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -1379,9 +1511,9 @@ fn spawn_card_ui_thread() {
         }
         let rgn = CreateRoundRectRgn(0, 0, CARD_W + 1, CARD_H + 1, 18, 18);
         SetWindowRgn(hwnd, rgn, 0);
-        SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA);
+        SetLayeredWindowAttributes(hwnd, 0, 246, LWA_ALPHA);
         SetTimer(hwnd, 1, 50, ptr::null());
-        log_line("Native Win32 Zero-Flicker Rounded Opponent Card created");
+        log_line("Native Win32 + GDI+ Wallpaper & Portrait Opponent Card created");
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
