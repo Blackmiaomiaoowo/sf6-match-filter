@@ -1,16 +1,14 @@
 -- ============================================================================
--- SF6 Match Filter & Auto-Decline (v1.1)
+-- SF6 Match Filter & Custom Ban (v1.2)
 -- Open-Source REFramework Lua Plugin for Street Fighter 6 (MIT License)
 --
--- Features:
---   1. Matchmaking Preview Overlay: displays opponent Fighter, Player Name,
---      User Code, Controls (Classic/Modern), and Direct/Relay route before accept.
---   2. Auto-Decline Filters: block any custom list of characters (Jamie ID=3
---      enabled by default), Modern controls, Relayed connections, or specific
---      banned players via native UIWidget_MatchingSelect / MatchEstablishCancel.
---   3. One-Click Custom Ban: click [Ban Fighter] or [Ban Player] directly on
---      the preview overlay or in the menu to add & save instantly (and decline
---      the current match immediately if on the confirm popup).
+-- v1.2 Fixes:
+--   - Dynamically resolves app.EConfigInputType enum values (Classic / Modern /
+--     Dynamic) from the running SF6 binary instead of hardcoding Modern == 1.
+--   - Falls back to scanning FGBattleSession.BattleMemberInfoList when
+--     GetEnemyMemberInfo() is nil during early handshake phases.
+--   - Logs startup enum values and every matchmaking confirmation event to
+--     reframework/data/dodge_jamie/match_history.log for instant verification.
 -- ============================================================================
 
 local CONFIG_PATH = "dodge_jamie/config.json"
@@ -85,11 +83,9 @@ local PHASE_NAMES = {
     [38] = "AR Confirm"
 }
 
-local INPUT_TYPE_NAMES = {
-    [0] = "Classic",
-    [1] = "Modern",
-    [2] = "Dynamic"
-}
+-- Dynamically populated from app.EConfigInputType on startup
+local INPUT_TYPE_NAMES = {}
+local MODERN_INPUT_VALUE = 1 -- overwritten by live enum inspection
 
 local config = {
     enabled = true,
@@ -101,20 +97,19 @@ local config = {
     blocked_fighters = {
         [3] = true -- Jamie
     },
-    -- Keyed by lowercase player name or user code string -> display label
     blocked_players = {}
 }
 
 local rt = {
     tick = 0,
     phase = 0,
+    last_logged_phase = -1,
     last_matching_id = "",
     declined_this_match = false,
     decline_attempt_tick = 0,
     total_declined = 0,
     last_action = "Ready (Auto-Decline Jamie + Modern ON)",
     custom_player_input = "",
-    quick_fighter_combo_idx = 1,
     enemy = {
         valid = false,
         fighter_id = -1,
@@ -124,9 +119,8 @@ local rt = {
         input_type = -1,
         input_name = "?",
         is_relayed = false,
-        raw_setting_dumped = false
+        logged_this_match = false
     },
-    -- Remember the last seen opponent even after popup closes so user can one-click ban them
     last_enemy = {
         valid = false,
         fighter_id = -1,
@@ -214,7 +208,58 @@ local function load_config()
     end
 end
 
+local function inspect_startup_schema()
+    local enum_parts = {}
+    local td_in = safe(function() return sdk.find_type_definition("app.EConfigInputType") end)
+    if td_in then
+        local fields = safe(function() return td_in:get_fields() end) or {}
+        for i = 1, #fields do
+            local f = fields[i]
+            if f and safe(function() return f:is_static() end) then
+                local fn = safe(function() return f:get_name() end)
+                local fv = safe(function() return f:get_data(nil) end)
+                if type(fn) == "string" and type(fv) == "number" then
+                    local iv = math.floor(fv)
+                    INPUT_TYPE_NAMES[iv] = fn
+                    enum_parts[#enum_parts + 1] = string.format("%s=%d", fn, iv)
+                    if string.find(string.lower(fn), "modern", 1, true) then
+                        MODERN_INPUT_VALUE = iv
+                    end
+                end
+            end
+        end
+    end
+
+    local set_fields = {}
+    local td_set = safe(function() return sdk.find_type_definition("app.network.FGBattleSession.FGBattleMemberSettingParam") end)
+    if td_set then
+        local fields = safe(function() return td_set:get_fields() end) or {}
+        for i = 1, #fields do
+            local fn = safe(function() return fields[i]:get_name() end) or "?"
+            local ft = safe(function() local t = fields[i]:get_type(); return t and t:get_name() or "?" end) or "?"
+            set_fields[#set_fields + 1] = fn .. ":" .. ft
+        end
+    end
+
+    local prof_fields = {}
+    local td_prof = safe(function() return sdk.find_type_definition("app.network.FGBattleSession.FGBattleMemberProfileParam") end)
+    if td_prof then
+        local fields = safe(function() return td_prof:get_fields() end) or {}
+        for i = 1, #fields do
+            local fn = safe(function() return fields[i]:get_name() end) or "?"
+            local ft = safe(function() local t = fields[i]:get_type(); return t and t:get_name() or "?" end) or "?"
+            prof_fields[#prof_fields + 1] = fn .. ":" .. ft
+        end
+    end
+
+    append_log("=== INIT SF6 Match Filter v1.2 ===")
+    append_log("EConfigInputType: " .. table.concat(enum_parts, ", ") .. " | MODERN_INPUT_VALUE=" .. tostring(MODERN_INPUT_VALUE))
+    append_log("FGBattleMemberSettingParam fields: " .. table.concat(set_fields, ", "))
+    append_log("FGBattleMemberProfileParam fields: " .. table.concat(prof_fields, ", "))
+end
+
 load_config()
+pcall(inspect_startup_schema)
 
 local function get_fighter_name(id)
     if type(id) ~= "number" or id <= 0 then return "Unknown (" .. tostring(id) .. ")" end
@@ -267,13 +312,13 @@ local function resolve_member_fields_once(setting_obj, profile_obj)
         local std = safe(function() return setting_obj:get_type_definition() end)
         if std then
             rt.f_setting_fighter_id = find_field_by_candidates(std, {
-                "FighterId", "_FighterId", "FighterID", "CharaId", "SelectedFighterId"
+                "FighterId", "_FighterId", "FighterID", "CharaId", "SelectedFighterId", "fighter_id"
             })
             rt.f_setting_selected_id = find_field_by_candidates(std, {
                 "SelectedFighterId", "_SelectedFighterId"
             })
             rt.f_setting_input_type = find_field_by_candidates(std, {
-                "InputType", "_InputType", "CommandType", "ControlType"
+                "InputType", "_InputType", "CommandType", "ControlType", "input_type"
             })
         end
     end
@@ -281,10 +326,10 @@ local function resolve_member_fields_once(setting_obj, profile_obj)
         local ptd = safe(function() return profile_obj:get_type_definition() end)
         if ptd then
             rt.f_profile_name = find_field_by_candidates(ptd, {
-                "FighterName", "PlayerName", "Name", "UserName", "DispName"
+                "FighterName", "PlayerName", "Name", "UserName", "DispName", "fighter_name"
             })
             rt.f_profile_code = find_field_by_candidates(ptd, {
-                "ShortId", "UserCode", "ShortID", "AccountId", "FighterCode"
+                "ShortId", "UserCode", "ShortID", "AccountId", "FighterCode", "short_id"
             })
         end
     end
@@ -311,6 +356,30 @@ local function is_player_banned(player_name, user_code)
     return false, nil
 end
 
+local function find_enemy_member_info(fg)
+    local enemy = safe(function() return fg:call("GetEnemyMemberInfo") end)
+    if enemy then return enemy end
+
+    -- Fallback: scan BattleMemberInfoList for member != SelfBattleMemberInfo
+    local self_info = safe(function() return fg:call("get_SelfBattleMemberInfo") end)
+    local self_addr = self_info and safe(function() return self_info:get_address() end) or 0
+    local list = safe(function() return fg:get_field("BattleMemberInfoList") end)
+    if list then
+        local count = safe(function() return list:call("get_Count") end) or 0
+        for i = 0, math.min(count - 1, 7) do
+            local item = safe(function() return list:call("get_Item", i) end)
+            if item then
+                local addr = safe(function() return item:get_address() end) or 0
+                local is_join = safe(function() return item:call("get_IsJoin") end)
+                if addr ~= 0 and addr ~= self_addr and is_join then
+                    return item
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function read_enemy_info()
     local fg = get_fg_session()
     if not fg then
@@ -318,7 +387,7 @@ local function read_enemy_info()
         return false
     end
 
-    local enemy_info = safe(function() return fg:call("GetEnemyMemberInfo") end)
+    local enemy_info = find_enemy_member_info(fg)
     if not enemy_info then
         rt.enemy.valid = false
         return false
@@ -343,19 +412,6 @@ local function read_enemy_info()
         if type(v) == "number" then fid = math.floor(v) end
     end
 
-    if fid <= 0 and not rt.enemy.raw_setting_dumped then
-        rt.enemy.raw_setting_dumped = true
-        local std = safe(function() return setting:get_type_definition() end)
-        local fields = std and safe(function() return std:get_fields() end) or {}
-        local parts = {}
-        for i = 1, #fields do
-            local fn = safe(function() return fields[i]:get_name() end) or "?"
-            local fv = safe(function() return fields[i]:get_data(setting) end)
-            parts[#parts + 1] = fn .. "=" .. tostring(fv)
-        end
-        append_log("DEBUG BattleSetting fields: " .. table.concat(parts, ", "))
-    end
-
     local input_type = -1
     if rt.f_setting_input_type then
         local v = safe(function() return rt.f_setting_input_type:get_data(setting) end)
@@ -372,7 +428,7 @@ local function read_enemy_info()
     rt.enemy.player_name = pname
     rt.enemy.user_code = ucode
     rt.enemy.input_type = input_type
-    rt.enemy.input_name = INPUT_TYPE_NAMES[input_type] or "?"
+    rt.enemy.input_name = INPUT_TYPE_NAMES[input_type] or ("Type#" .. tostring(input_type))
     rt.enemy.is_relayed = relayed
 
     if rt.enemy.valid then
@@ -381,6 +437,13 @@ local function read_enemy_info()
         rt.last_enemy.fighter_name = rt.enemy.fighter_name
         rt.last_enemy.player_name = pname
         rt.last_enemy.user_code = ucode
+
+        if not rt.enemy.logged_this_match then
+            rt.enemy.logged_this_match = true
+            append_log(string.format("SEEN | phase=%d | fighter=%s(id=%d) | input=%s(%d, modern_val=%d) | name=%s | code=%s | relay=%s",
+                rt.phase, rt.enemy.fighter_name, fid, rt.enemy.input_name, input_type, MODERN_INPUT_VALUE,
+                pname, ucode, tostring(relayed)))
+        end
     end
 
     return rt.enemy.valid
@@ -397,8 +460,8 @@ local function should_decline_enemy()
     if pb then
         return true, pb_reason
     end
-    if config.decline_modern and rt.enemy.input_type == 1 then
-        return true, "Modern Controls"
+    if config.decline_modern and rt.enemy.input_type == MODERN_INPUT_VALUE then
+        return true, "Modern Controls (" .. rt.enemy.input_name .. ")"
     end
     if config.decline_relay and rt.enemy.is_relayed then
         return true, "Relayed Connection"
@@ -435,9 +498,9 @@ local function execute_native_decline(mm, reason)
     rt.decline_attempt_tick = rt.tick
     rt.total_declined = rt.total_declined + 1
     rt.last_action = string.format("Auto-Declined %s (%s)", rt.enemy.fighter_name, reason)
-    append_log(string.format("DECLINED | enemy=%s (id=%d, name=%s, code=%s, ctrl=%s, relay=%s) | reason=%s | via=%s",
+    append_log(string.format("DECLINED | enemy=%s (id=%d, name=%s, code=%s, ctrl=%s[%d], relay=%s) | reason=%s | via=%s",
         rt.enemy.fighter_name, rt.enemy.fighter_id, rt.enemy.player_name, rt.enemy.user_code,
-        rt.enemy.input_name, tostring(rt.enemy.is_relayed), reason, used_method))
+        rt.enemy.input_name, rt.enemy.input_type, tostring(rt.enemy.is_relayed), reason, used_method))
 end
 
 local function one_click_ban_fighter(fighter_id)
@@ -490,17 +553,24 @@ re.on_frame(function()
             rt.declined_this_match = false
             rt.decline_attempt_tick = 0
             rt.enemy.valid = false
-            rt.enemy.raw_setting_dumped = false
+            rt.enemy.logged_this_match = false
         end
 
         if phase == PHASE.IDLE or phase == PHASE.MATCHMAKE or phase == PHASE.ABORT then
             rt.declined_this_match = false
             rt.enemy.valid = false
+            rt.enemy.logged_this_match = false
             return
         end
 
         if phase >= PHASE.FG_CONNECT_RDY and phase <= PHASE.FG_CONFIRM_WAIT then
             local has_enemy = read_enemy_info()
+            if phase ~= rt.last_logged_phase and (phase == PHASE.FG_CONFIRM or phase == PHASE.FG_STANDBY) then
+                rt.last_logged_phase = phase
+                if not has_enemy then
+                    append_log(string.format("PHASE %d entered but enemy info not yet ready (valid=false)", phase))
+                end
+            end
             if has_enemy and (phase == PHASE.FG_CONFIRM or phase == PHASE.AR_CONFIRM) then
                 local decline, reason = should_decline_enemy()
                 if decline then
@@ -535,7 +605,7 @@ re.on_frame(function()
             if target then
                 local prefix = rt.enemy.valid and "Opponent Fighter: " or "Last Opponent: "
                 local is_blocked = config.blocked_fighters[target.fighter_id] == true
-                local is_modern_blocked = rt.enemy.valid and config.decline_modern and (rt.enemy.input_type == 1)
+                local is_modern_blocked = rt.enemy.valid and config.decline_modern and (rt.enemy.input_type == MODERN_INPUT_VALUE)
                 local line = string.format("%s%s (ID: %d)", prefix, target.fighter_name, target.fighter_id)
                 if is_blocked then
                     imgui.text_colored(line .. "  [BANNED]", 0xFF4444FF)
@@ -570,7 +640,6 @@ re.on_frame(function()
                 end
 
                 imgui.separator()
-                -- One-Click Custom Ban buttons right on the overlay
                 if not is_blocked then
                     if imgui.button("One-Click Ban " .. target.fighter_name) then
                         one_click_ban_fighter(target.fighter_id)
@@ -599,7 +668,7 @@ end)
 
 -- REFramework Menu UI
 re.on_draw_ui(function()
-    if imgui.tree_node("SF6 Match Filter & Custom Ban (v1.1)") then
+    if imgui.tree_node("SF6 Match Filter & Custom Ban (v1.2)") then
         local changed = false
         local c1, v1 = imgui.checkbox("Enable Auto-Decline", config.enabled)
         if c1 then config.enabled = v1; changed = true end
@@ -618,10 +687,10 @@ re.on_draw_ui(function()
 
         imgui.separator()
         imgui.text("Phase: " .. (PHASE_NAMES[rt.phase] or tostring(rt.phase)))
+        imgui.text("Modern Enum Value: " .. tostring(MODERN_INPUT_VALUE))
         imgui.text("Last Action: " .. rt.last_action)
         imgui.text("Total Auto-Declined: " .. tostring(rt.total_declined))
 
-        -- One-Click Ban Last Seen Opponent right from menu
         if rt.last_enemy.valid then
             imgui.separator()
             imgui.text(string.format("Last Seen Opponent: %s (ID=%d) %s",
