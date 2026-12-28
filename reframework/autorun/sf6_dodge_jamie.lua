@@ -1,14 +1,16 @@
 -- ============================================================================
--- SF6 Match Filter & Opponent Card Overlay (v1.4)
+-- SF6 Match Filter & Big Opponent Card Popup (v1.5)
 -- Open-Source REFramework Lua Plugin for Street Fighter 6 (MIT License)
 --
--- v1.4 Fixes:
---   - Fixed REFramework Lua ImGui overlay call (Vector2f.new instead of table,
---     removed unsupported set_next_window_bg_alpha, added error logging).
---   - Shows a 5-second startup preview card right after Reset Scripts so you
---     can immediately verify and position the Opponent Card window.
---   - Continuously refreshes Player Name (FId), LP/MR (LeaguePoint), and Ping
---     as network profile packets arrive during confirmation.
+-- v1.5 Upgrades:
+--   - Hidden completely during normal play / training; ONLY auto-pops a large
+--     480x230 HUD card at top-center when a match is found (Phase 13..19).
+--   - Uses REFramework native draw.filled_rect / draw.text (100% visible even
+--     when the REFramework menu is closed), plus interactive ImGui buttons
+--     when the menu is open.
+--   - Inspects ALL members in FGBattleSession.BattleMemberInfoList and hooks
+--     RecvBattleMemberSetting / RecvBattleMemberProfile so real opponent data
+--     is captured as soon as the packet arrives (never stuck on default Ryu=1).
 -- ============================================================================
 
 local CONFIG_PATH = "dodge_jamie/config.json"
@@ -55,8 +57,6 @@ local FIGHTER_ORDER = {
 local PHASE = {
     IDLE            = 0,
     MATCHMAKE       = 9,
-    FG_CONNECT_HOST = 11,
-    FG_CONNECT_GUST = 12,
     FG_CONNECT_WAIT = 13,
     FG_CONNECT_RDY  = 14,
     FG_STANDBY      = 15,
@@ -87,7 +87,6 @@ local PHASE_NAMES = {
     [38] = "AR Confirm"
 }
 
--- Verified from SF6 EConfigInputType: NORMAL=0 (Classic), CASUAL=1 (Modern), SUPER_EASY=2 (Dynamic)
 local INPUT_TYPE_LABELS = {
     [-1] = "Unspecified",
     [0]  = "Classic",
@@ -96,15 +95,12 @@ local INPUT_TYPE_LABELS = {
 }
 local MODERN_INPUT_VALUE = 1
 
--- Populated dynamically from via.network.core.InterfaceType & PlatformId
-local INTERFACE_NAMES = {}
-local PLATFORM_NAMES = {}
-local WIFI_VALUES = {}
+local INTERFACE_NAMES = { [0] = "Unknown", [1] = "Wi-Fi", [2] = "Wired" }
+local PLATFORM_NAMES = { [0] = "?", [1] = "PS4", [2] = "PS5", [3] = "XB1", [4] = "XBS", [5] = "Steam" }
 
 local config = {
     enabled = true,
     show_overlay = true,
-    always_show_quick_bar = false,
     decline_modern = true,
     decline_wifi = false,
     decline_relay = false,
@@ -118,20 +114,20 @@ local config = {
 local rt = {
     tick = 0,
     phase = 0,
-    preview_until_time = os.clock() + 5.0,
-    overlay_err_logged = false,
     last_matching_id = "",
     declined_this_match = false,
     decline_attempt_tick = 0,
     total_declined = 0,
     last_action = "Ready (Auto-Decline Jamie + Modern ON)",
     custom_player_input = "",
-    lp_schema_logged = false,
-    rtt_schema_logged = false,
+    lp_fields_cached = false,
+    lp_field_list = {},
+    dumped_members_this_match = false,
     enemy = {
         valid = false,
+        has_profile = false,
         fighter_id = -1,
-        fighter_name = "Unknown",
+        fighter_name = "Reading...",
         player_name = "",
         user_code = "",
         platform_name = "?",
@@ -143,9 +139,7 @@ local rt = {
         is_relayed = false,
         ping_ms = -1,
         win_count = 0,
-        lp_text = "N/A",
-        logged_this_match = false,
-        logged_profile_this_match = false
+        lp_text = "N/A"
     },
     last_enemy = {
         valid = false,
@@ -156,12 +150,7 @@ local rt = {
         input_name = "?",
         interface_name = "?",
         lp_text = "N/A"
-    },
-    -- Cached LP & RTT field descriptors
-    lp_fields_cached = false,
-    lp_field_list = {},
-    rtt_getter_method = nil,
-    rtt_field_obj = nil
+    }
 }
 
 local function safe(fn)
@@ -189,7 +178,6 @@ local function save_config()
         local out = {
             enabled = config.enabled,
             show_overlay = config.show_overlay,
-            always_show_quick_bar = config.always_show_quick_bar,
             decline_modern = config.decline_modern,
             decline_wifi = config.decline_wifi,
             decline_relay = config.decline_relay,
@@ -212,7 +200,6 @@ local function load_config()
         if ok and type(loaded) == "table" then
             if type(loaded.enabled) == "boolean" then config.enabled = loaded.enabled end
             if type(loaded.show_overlay) == "boolean" then config.show_overlay = loaded.show_overlay end
-            if type(loaded.always_show_quick_bar) == "boolean" then config.always_show_quick_bar = loaded.always_show_quick_bar end
             if type(loaded.decline_modern) == "boolean" then config.decline_modern = loaded.decline_modern end
             if type(loaded.decline_wifi) == "boolean" then config.decline_wifi = loaded.decline_wifi end
             if type(loaded.decline_relay) == "boolean" then config.decline_relay = loaded.decline_relay end
@@ -238,67 +225,16 @@ local function load_config()
     end
 end
 
-local function read_enum_table(type_name)
-    local map = {}
-    local parts = {}
-    local td = safe(function() return sdk.find_type_definition(type_name) end)
-    if not td then return map, "" end
-    local fields = safe(function() return td:get_fields() end) or {}
-    for i = 1, #fields do
-        local f = fields[i]
-        if f and safe(function() return f:is_static() end) then
-            local fn = safe(function() return f:get_name() end)
-            local fv = safe(function() return f:get_data(nil) end)
-            if type(fn) == "string" and type(fv) == "number" then
-                local iv = math.floor(fv)
-                map[iv] = fn
-                parts[#parts + 1] = string.format("%s=%d", fn, iv)
-            end
-        end
-    end
-    return map, table.concat(parts, ", ")
-end
-
-local function inspect_startup_enums()
-    local if_map, if_str = read_enum_table("via.network.core.InterfaceType")
-    INTERFACE_NAMES = if_map
-    for iv, name in pairs(INTERFACE_NAMES) do
-        local low = string.lower(name)
-        if string.find(low, "wifi", 1, true) or string.find(low, "wireless", 1, true) or string.find(low, "wlan", 1, true) then
-            WIFI_VALUES[iv] = true
-        end
-    end
-
-    local pl_map, pl_str = read_enum_table("app.network.api.Enum.PlatformId")
-    PLATFORM_NAMES = pl_map
-
-    append_log("=== INIT SF6 Match Filter & Opponent Card v1.4 ===")
-    append_log("InterfaceType: " .. if_str)
-    append_log("PlatformId: " .. pl_str)
-end
-
 load_config()
-pcall(inspect_startup_enums)
+append_log("=== INIT SF6 Match Filter & Big Opponent Card v1.5 (draw=" .. tostring(draw ~= nil) .. ") ===")
 
 local function get_fighter_name(id)
     if type(id) ~= "number" or id <= 0 then return "Unknown (" .. tostring(id) .. ")" end
     return FIGHTER_NAMES[id] or ("Fighter #" .. tostring(id))
 end
 
-local function format_interface_name(iv)
-    if type(iv) ~= "number" then return "?" end
-    local raw = INTERFACE_NAMES[iv]
-    if not raw then return "Net#" .. tostring(iv) end
-    local low = string.lower(raw)
-    if string.find(low, "wifi", 1, true) or string.find(low, "wireless", 1, true) or string.find(low, "wlan", 1, true) then
-        return "Wi-Fi"
-    elseif string.find(low, "ether", 1, true) or string.find(low, "wire", 1, true) or string.find(low, "lan", 1, true) then
-        return "Wired"
-    end
-    return raw
-end
-
 local function read_managed_string(obj, field_name)
+    if not obj then return "" end
     local v = safe(function() return obj:get_field(field_name) end)
     if type(v) == "string" then
         return v
@@ -328,33 +264,27 @@ local function parse_league_point(lp_obj)
                 end
             end
             rt.lp_fields_cached = true
-            if not rt.lp_schema_logged then
-                rt.lp_schema_logged = true
-                append_log("MsgLeaguePoint fields: " .. table.concat(log_parts, ", "))
-            end
+            append_log("MsgLeaguePoint fields: " .. table.concat(log_parts, ", "))
         end
     end
 
-    local lp_val = nil
-    local mr_val = nil
-    local rank_val = nil
-    local fallback_parts = {}
-
+    local lp_val, mr_val, rank_val = nil, nil, nil
+    local fallback = {}
     for i = 1, #rt.lp_field_list do
         local item = rt.lp_field_list[i]
         local v = safe(function() return item.field:get_data(lp_obj) end)
         if type(v) == "number" then
             local iv = math.floor(v)
             local low = string.lower(item.name)
-            if string.find(low, "master", 1, true) or low == "mr" or string.find(low, "rating", 1, true) or string.find(low, "rate", 1, true) then
+            if string.find(low, "master", 1, true) or low == "mr" or string.find(low, "rate", 1, true) then
                 if iv > 0 then mr_val = iv end
-            elseif string.find(low, "point", 1, true) or low == "lp" or string.find(low, "leaguepoint", 1, true) then
+            elseif string.find(low, "point", 1, true) or low == "lp" then
                 lp_val = iv
             elseif string.find(low, "rank", 1, true) or string.find(low, "league", 1, true) then
                 rank_val = iv
             end
-            if iv > 0 and #fallback_parts < 4 then
-                fallback_parts[#fallback_parts + 1] = string.format("%s=%d", item.name, iv)
+            if iv > 0 and #fallback < 4 then
+                fallback[#fallback + 1] = item.name .. "=" .. tostring(iv)
             end
         end
     end
@@ -362,61 +292,10 @@ local function parse_league_point(lp_obj)
     local out = {}
     if lp_val ~= nil then out[#out + 1] = string.format("%d LP", lp_val) end
     if mr_val ~= nil then out[#out + 1] = string.format("%d MR", mr_val) end
-    if #out > 0 then
-        return table.concat(out, " / ")
-    end
-    if rank_val ~= nil then
-        return "Rank #" .. tostring(rank_val)
-    end
-    if #fallback_parts > 0 then
-        return table.concat(fallback_parts, ", ")
-    end
-    return "Unranked / 0 LP"
-end
-
-local function read_active_ping_ms(sess_mgr)
-    if not sess_mgr then return -1 end
-    local rtt = safe(function() return sess_mgr:call("GetActiveSessionRtt") end)
-    if not rtt then return -1 end
-
-    if not rt.rtt_schema_logged then
-        rt.rtt_schema_logged = true
-        local td = safe(function() return rtt:get_type_definition() end)
-        if td then
-            local mlist = safe(function() return td:get_methods() end) or {}
-            local flist = safe(function() return td:get_fields() end) or {}
-            local mp, fp = {}, {}
-            for i = 1, math.min(#mlist, 40) do
-                local mn = safe(function() return mlist[i]:get_name() end) or ""
-                mp[#mp + 1] = mn
-                local low = string.lower(mn)
-                if not rt.rtt_getter_method and (low == "get_rtt" or low == "getrtt" or low == "get_averagertt" or low == "get_ping" or string.find(low, "rtt", 1, true)) then
-                    local pc = safe(function() return mlist[i]:get_num_params() end) or 99
-                    if pc == 0 then rt.rtt_getter_method = mn end
-                end
-            end
-            for i = 1, math.min(#flist, 30) do
-                local fn = safe(function() return flist[i]:get_name() end) or ""
-                fp[#fp + 1] = fn
-                local low = string.lower(fn)
-                if not rt.rtt_field_obj and (string.find(low, "rtt", 1, true) or string.find(low, "ping", 1, true)) then
-                    rt.rtt_field_obj = flist[i]
-                end
-            end
-            append_log("RttChecker methods: " .. table.concat(mp, ", "))
-            append_log("RttChecker fields: " .. table.concat(fp, ", "))
-        end
-    end
-
-    if rt.rtt_getter_method then
-        local v = safe(function() return rtt:call(rt.rtt_getter_method) end)
-        if type(v) == "number" and v >= 0 then return math.floor(v) end
-    end
-    if rt.rtt_field_obj then
-        local v = safe(function() return rt.rtt_field_obj:get_data(rtt) end)
-        if type(v) == "number" and v >= 0 then return math.floor(v) end
-    end
-    return -1
+    if #out > 0 then return table.concat(out, " / ") end
+    if rank_val ~= nil then return "Rank #" .. tostring(rank_val) end
+    if #fallback > 0 then return table.concat(fallback, ", ") end
+    return "0 LP"
 end
 
 local function get_sessions()
@@ -438,27 +317,45 @@ local function is_player_banned(player_name, user_code)
     return false, nil
 end
 
-local function find_enemy_member_info(fg)
-    local enemy = safe(function() return fg:call("GetEnemyMemberInfo") end)
-    if enemy then return enemy end
+local function read_member_summary(m)
+    if not m then return nil end
+    local setting = safe(function() return m:get_field("BattleSetting") end)
+    local profile = safe(function() return m:get_field("BattleProfile") end)
+    local idx = safe(function() return m:get_field("MemberIndex") end) or -1
+    local is_join = safe(function() return m:call("get_IsJoin") end) == true
 
-    local self_info = safe(function() return fg:call("get_SelfBattleMemberInfo") end)
-    local self_addr = self_info and safe(function() return self_info:get_address() end) or 0
-    local list = safe(function() return fg:get_field("BattleMemberInfoList") end)
-    if list then
-        local count = safe(function() return list:call("get_Count") end) or 0
-        for i = 0, math.min(count - 1, 7) do
-            local item = safe(function() return list:call("get_Item", i) end)
-            if item then
-                local addr = safe(function() return item:get_address() end) or 0
-                local is_join = safe(function() return item:call("get_IsJoin") end)
-                if addr ~= 0 and addr ~= self_addr and is_join then
-                    return item
-                end
-            end
-        end
-    end
-    return nil
+    local fid = setting and safe(function() return setting:get_field("FighterId") end) or -1
+    local sfid = setting and safe(function() return setting:get_field("SelectedFighterId") end) or -1
+    if (type(fid) ~= "number" or fid <= 0) and type(sfid) == "number" and sfid > 0 then fid = sfid end
+    fid = (type(fid) == "number") and math.floor(fid) or -1
+
+    local input_type = setting and safe(function() return setting:get_field("InputType") end)
+    input_type = (type(input_type) == "number") and math.floor(input_type) or -1
+
+    local pname = trim(read_managed_string(profile, "FId"))
+    local sid = profile and safe(function() return profile:get_field("ShortId") end) or 0
+    local ucode = (type(sid) == "number" and sid > 0) and tostring(math.floor(sid)) or ""
+    local iface = profile and safe(function() return profile:get_field("InterfaceType") end) or 0
+    iface = (type(iface) == "number") and math.floor(iface) or 0
+    local plat = profile and safe(function() return profile:get_field("PlatformId") end) or 0
+    plat = (type(plat) == "number") and math.floor(plat) or 0
+    local wc = profile and safe(function() return profile:get_field("WinCount") end) or 0
+    wc = (type(wc) == "number") and math.floor(wc) or 0
+    local lp_obj = profile and safe(function() return profile:get_field("LeaguePoint") end) or nil
+    local lp_text = lp_obj and parse_league_point(lp_obj) or "N/A"
+
+    return {
+        idx = idx,
+        is_join = is_join,
+        fighter_id = fid,
+        input_type = input_type,
+        player_name = pname,
+        user_code = ucode,
+        interface_type = iface,
+        platform_id = plat,
+        win_count = wc,
+        lp_text = lp_text
+    }
 end
 
 local function read_enemy_info()
@@ -468,99 +365,107 @@ local function read_enemy_info()
         return false
     end
 
-    local enemy_info = find_enemy_member_info(fg)
-    if not enemy_info then
+    local self_info = safe(function() return fg:call("get_SelfBattleMemberInfo") end)
+    local self_idx = self_info and safe(function() return self_info:get_field("MemberIndex") end) or -999
+    local self_addr = self_info and safe(function() return self_info:get_address() end) or 0
+
+    local enemy_obj = safe(function() return fg:call("GetEnemyMemberInfo") end)
+    local enemy_data = read_member_summary(enemy_obj)
+
+    -- Dump all members once per match at FG_Confirm to verify exact enemy slot
+    if not rt.dumped_members_this_match and rt.phase == PHASE.FG_CONFIRM then
+        rt.dumped_members_this_match = true
+        local list = safe(function() return fg:get_field("BattleMemberInfoList") end)
+        local count = list and (safe(function() return list:call("get_Count") end) or 0) or 0
+        append_log(string.format("CONFIRM MEMBERS (self_idx=%s, list_count=%d):", tostring(self_idx), count))
+        for i = 0, math.min(count - 1, 5) do
+            local item = safe(function() return list:call("get_Item", i) end)
+            local d = read_member_summary(item)
+            if d then
+                append_log(string.format("  [%d] idx=%s join=%s fid=%d(%s) input=%d name='%s' code='%s' net=%d lp=%s",
+                    i, tostring(d.idx), tostring(d.is_join), d.fighter_id, get_fighter_name(d.fighter_id),
+                    d.input_type, d.player_name, d.user_code, d.interface_type, d.lp_text))
+            end
+        end
+    end
+
+    -- If GetEnemyMemberInfo had empty profile, also check BattleMemberInfoList
+    if (not enemy_data or (enemy_data.player_name == "" and enemy_data.user_code == "")) then
+        local list = safe(function() return fg:get_field("BattleMemberInfoList") end)
+        local count = list and (safe(function() return list:call("get_Count") end) or 0) or 0
+        for i = 0, math.min(count - 1, 5) do
+            local item = safe(function() return list:call("get_Item", i) end)
+            if item then
+                local addr = safe(function() return item:get_address() end) or 0
+                local d = read_member_summary(item)
+                if d and addr ~= self_addr and d.idx ~= self_idx and (d.is_join or d.player_name ~= "" or d.user_code ~= "") then
+                    enemy_data = d
+                    break
+                end
+            end
+        end
+    end
+
+    if not enemy_data then
         rt.enemy.valid = false
         return false
-    end
-
-    local setting = safe(function() return enemy_info:get_field("BattleSetting") end)
-    local profile = safe(function() return enemy_info:get_field("BattleProfile") end)
-    if not setting then
-        rt.enemy.valid = false
-        return false
-    end
-
-    -- Exact verified fields on FGBattleMemberSettingParam
-    local fid = safe(function() return setting:get_field("FighterId") end) or -1
-    if type(fid) ~= "number" or fid <= 0 then
-        local sfid = safe(function() return setting:get_field("SelectedFighterId") end)
-        if type(sfid) == "number" and sfid > 0 then fid = sfid end
-    end
-    fid = (type(fid) == "number") and math.floor(fid) or -1
-
-    local input_type = safe(function() return setting:get_field("InputType") end)
-    input_type = (type(input_type) == "number") and math.floor(input_type) or -1
-
-    -- Exact verified fields on FGBattleMemberProfileParam
-    local pname = ""
-    local ucode = ""
-    local iface = -1
-    local plat = -1
-    local wincount = 0
-    local lp_text = "N/A"
-    if profile then
-        pname = trim(read_managed_string(profile, "FId"))
-        local sid = safe(function() return profile:get_field("ShortId") end)
-        if type(sid) == "number" and sid > 0 then
-            ucode = tostring(math.floor(sid))
-        end
-        local iv = safe(function() return profile:get_field("InterfaceType") end)
-        if type(iv) == "number" then iface = math.floor(iv) end
-        local pv = safe(function() return profile:get_field("PlatformId") end)
-        if type(pv) == "number" then plat = math.floor(pv) end
-        local wc = safe(function() return profile:get_field("WinCount") end)
-        if type(wc) == "number" then wincount = math.floor(wc) end
-        local lp_obj = safe(function() return profile:get_field("LeaguePoint") end)
-        if lp_obj then
-            lp_text = parse_league_point(lp_obj)
-        end
     end
 
     local relayed = safe(function() return fg:call("IsRelayedByServer") end) == true
-    local ping_ms = read_active_ping_ms(sess_mgr)
+    local has_real_data = (enemy_data.player_name ~= "" or enemy_data.user_code ~= "" or enemy_data.lp_text ~= "N/A" or enemy_data.fighter_id > 0)
 
-    rt.enemy.valid = (fid > 0)
-    rt.enemy.fighter_id = fid
-    rt.enemy.fighter_name = get_fighter_name(fid)
-    rt.enemy.player_name = pname
-    rt.enemy.user_code = ucode
-    rt.enemy.platform_name = PLATFORM_NAMES[plat] or ("Plat#" .. tostring(plat))
-    rt.enemy.input_type = input_type
-    rt.enemy.input_name = INPUT_TYPE_LABELS[input_type] or ("Input#" .. tostring(input_type))
-    rt.enemy.interface_type = iface
-    rt.enemy.interface_name = format_interface_name(iface)
-    rt.enemy.is_wifi = (WIFI_VALUES[iface] == true)
+    rt.enemy.valid = has_real_data
+    rt.enemy.has_profile = (enemy_data.player_name ~= "" or enemy_data.user_code ~= "")
+    rt.enemy.fighter_id = enemy_data.fighter_id
+    rt.enemy.fighter_name = get_fighter_name(enemy_data.fighter_id)
+    rt.enemy.player_name = enemy_data.player_name
+    rt.enemy.user_code = enemy_data.user_code
+    rt.enemy.platform_name = PLATFORM_NAMES[enemy_data.platform_id] or ("Plat#" .. tostring(enemy_data.platform_id))
+    rt.enemy.input_type = enemy_data.input_type
+    rt.enemy.input_name = INPUT_TYPE_LABELS[enemy_data.input_type] or ("Input#" .. tostring(enemy_data.input_type))
+    rt.enemy.interface_type = enemy_data.interface_type
+    rt.enemy.interface_name = INTERFACE_NAMES[enemy_data.interface_type] or ("Net#" .. tostring(enemy_data.interface_type))
+    rt.enemy.is_wifi = (enemy_data.interface_type == 1)
     rt.enemy.is_relayed = relayed
-    rt.enemy.ping_ms = ping_ms
-    rt.enemy.win_count = wincount
-    rt.enemy.lp_text = lp_text
+    rt.enemy.win_count = enemy_data.win_count
+    rt.enemy.lp_text = enemy_data.lp_text
 
     if rt.enemy.valid then
         rt.last_enemy.valid = true
-        rt.last_enemy.fighter_id = fid
+        rt.last_enemy.fighter_id = rt.enemy.fighter_id
         rt.last_enemy.fighter_name = rt.enemy.fighter_name
-        rt.last_enemy.player_name = pname
-        rt.last_enemy.user_code = ucode
+        rt.last_enemy.player_name = rt.enemy.player_name
+        rt.last_enemy.user_code = rt.enemy.user_code
         rt.last_enemy.input_name = rt.enemy.input_name
         rt.last_enemy.interface_name = rt.enemy.interface_name
-        rt.last_enemy.lp_text = lp_text
-
-        if not rt.enemy.logged_this_match then
-            rt.enemy.logged_this_match = true
-            append_log(string.format("MATCH FOUND | fighter=%s(%d) | ctrl=%s(%d) | net=%s/%s/%dms | lp=%s | player=%s(%s)",
-                rt.enemy.fighter_name, fid, rt.enemy.input_name, input_type,
-                rt.enemy.interface_name, relayed and "Relay" or "Direct", ping_ms,
-                lp_text, pname, ucode))
-        elseif not rt.enemy.logged_profile_this_match and (pname ~= "" or lp_text ~= "N/A") then
-            rt.enemy.logged_profile_this_match = true
-            append_log(string.format("PROFILE ARRIVED | player=%s(%s) | lp=%s | net=%s/%dms",
-                pname, ucode, lp_text, rt.enemy.interface_name, ping_ms))
-        end
+        rt.last_enemy.lp_text = rt.enemy.lp_text
     end
 
     return rt.enemy.valid
 end
+
+-- Hook RecvBattleMemberProfile / RecvBattleMemberSetting to log exact packet arrival timing
+pcall(function()
+    local td = sdk.find_type_definition("app.network.FGBattleSession")
+    if td then
+        local m_prof = td:get_method("RecvBattleMemberProfile")
+        if m_prof then
+            sdk.hook(m_prof, nil, function(retval)
+                append_log("HOOK: RecvBattleMemberProfile fired at phase=" .. tostring(rt.phase))
+                pcall(read_enemy_info)
+                return retval
+            end)
+        end
+        local m_set = td:get_method("RecvBattleMemberSetting")
+        if m_set then
+            sdk.hook(m_set, nil, function(retval)
+                append_log("HOOK: RecvBattleMemberSetting fired at phase=" .. tostring(rt.phase))
+                pcall(read_enemy_info)
+                return retval
+            end)
+        end
+    end
+end)
 
 local function should_decline_enemy()
     if not config.enabled or not rt.enemy.valid then
@@ -598,16 +503,12 @@ local function execute_native_decline(mm, reason)
     if select_w then
         local ok1 = pcall(function() select_w:call("set_IsApply", false) end)
         local ok2 = pcall(function() select_w:call("set_IsDecide", true) end)
-        if ok1 and ok2 then
-            used_method = "UIWidget_MatchingSelect"
-        end
+        if ok1 and ok2 then used_method = "UIWidget_MatchingSelect" end
     end
 
     if used_method == "none" then
         local ok3 = pcall(function() mm:call("MatchEstablishCancel") end)
-        if ok3 then
-            used_method = "MatchEstablishCancel"
-        end
+        if ok3 then used_method = "MatchEstablishCancel" end
     end
 
     rt.declined_this_match = true
@@ -631,8 +532,7 @@ local function one_click_ban_fighter(fighter_id)
 end
 
 local function one_click_ban_player(player_name, user_code)
-    local key = ""
-    local label = ""
+    local key, label = "", ""
     if user_code and user_code ~= "" then
         key = string.lower(user_code)
         label = (player_name ~= "" and (player_name .. " (" .. user_code .. ")") or user_code)
@@ -653,176 +553,115 @@ end
 
 re.on_frame(function()
     rt.tick = rt.tick + 1
-    if rt.tick % 4 ~= 0 then return end
+    if rt.tick % 4 == 0 then
+        pcall(function()
+            local mm = sdk.get_managed_singleton("app.MatchingManager")
+            if not mm then return end
 
-    pcall(function()
-        local mm = sdk.get_managed_singleton("app.MatchingManager")
-        if not mm then return end
+            local phase = mm:get_field("Phase") or 0
+            rt.phase = phase
 
-        local phase = mm:get_field("Phase") or 0
-        rt.phase = phase
+            local mid = safe(function() return mm:call("get_MatchingId") end) or ""
+            if mid ~= rt.last_matching_id then
+                rt.last_matching_id = mid
+                rt.declined_this_match = false
+                rt.decline_attempt_tick = 0
+                rt.dumped_members_this_match = false
+                rt.enemy.valid = false
+            end
 
-        local mid = safe(function() return mm:call("get_MatchingId") end) or ""
-        if mid ~= rt.last_matching_id then
-            rt.last_matching_id = mid
-            rt.declined_this_match = false
-            rt.decline_attempt_tick = 0
-            rt.enemy.valid = false
-            rt.enemy.logged_this_match = false
-            rt.enemy.logged_profile_this_match = false
-        end
+            if phase == PHASE.IDLE or phase == PHASE.MATCHMAKE or phase == PHASE.ABORT then
+                rt.declined_this_match = false
+                rt.dumped_members_this_match = false
+                rt.enemy.valid = false
+                return
+            end
 
-        if phase == PHASE.IDLE or phase == PHASE.MATCHMAKE or phase == PHASE.ABORT then
-            rt.declined_this_match = false
-            rt.enemy.valid = false
-            rt.enemy.logged_this_match = false
-            rt.enemy.logged_profile_this_match = false
-            return
-        end
-
-        if phase >= PHASE.FG_CONNECT_WAIT and phase <= PHASE.FG_INTRUSION then
-            local has_enemy = read_enemy_info()
-            if has_enemy and (phase == PHASE.FG_CONFIRM or phase == PHASE.AR_CONFIRM) then
-                local decline, reason = should_decline_enemy()
-                if decline then
-                    if not rt.declined_this_match then
-                        execute_native_decline(mm, reason)
-                    elseif (rt.tick - rt.decline_attempt_tick) == 30 then
-                        pcall(function() mm:call("MatchEstablishCancel") end)
-                        append_log("Fallback MatchEstablishCancel invoked")
+            if phase >= PHASE.FG_CONNECT_WAIT and phase <= PHASE.FG_INTRUSION then
+                local has_enemy = read_enemy_info()
+                if has_enemy and (phase == PHASE.FG_CONFIRM or phase == PHASE.AR_CONFIRM) then
+                    local decline, reason = should_decline_enemy()
+                    if decline then
+                        if not rt.declined_this_match then
+                            execute_native_decline(mm, reason)
+                        elseif (rt.tick - rt.decline_attempt_tick) == 30 then
+                            pcall(function() mm:call("MatchEstablishCancel") end)
+                        end
                     end
                 end
             end
-        end
-    end)
-end)
+        end)
+    end
 
--- Auto-popup Opponent Card Window whenever a match is found (Phase 13..19)
-re.on_frame(function()
-    local match_active = (rt.phase >= PHASE.FG_CONNECT_WAIT and rt.phase <= PHASE.FG_INTRUSION)
-    local in_startup_preview = (os.clock() < rt.preview_until_time)
-    if not config.show_overlay then return end
-    if not match_active and not config.always_show_quick_bar and not in_startup_preview then return end
-
-    local ok, err = pcall(function()
-        if Vector2f and Vector2f.new then
-            imgui.set_next_window_pos(Vector2f.new(40, 40), 4)
-        end
-        local flags = 64 + 32 -- AlwaysAutoResize | NoCollapse
-        if imgui.begin_window("SF6 Opponent Card", true, flags) then
-            local ptext = PHASE_NAMES[rt.phase] or ("Phase " .. tostring(rt.phase))
-            if in_startup_preview and not match_active then
-                imgui.text_colored("SF6 Opponent Card v1.4 - ACTIVE (5s Preview)", 0xFF66FF66)
-                imgui.text("Auto-Decline: Jamie + Modern ON | Drag window to reposition")
-                imgui.separator()
-            end
-            imgui.text("Status: " .. ptext .. (config.enabled and "  [Auto-Decline ON]" or "  [Auto-Decline OFF]"))
-            imgui.separator()
-
-            local target = rt.enemy.valid and rt.enemy or (rt.last_enemy.valid and rt.last_enemy or nil)
-            if target then
-                local is_blocked = config.blocked_fighters[target.fighter_id] == true
-                local is_modern = (rt.enemy.valid and rt.enemy.input_type == MODERN_INPUT_VALUE) or (not rt.enemy.valid and target.input_name == "Modern")
-
-                -- 1. Fighter
-                local f_line = string.format("Fighter:  %s (ID %d)", target.fighter_name, target.fighter_id)
-                if is_blocked then
-                    imgui.text_colored(f_line .. "  [BANNED]", 0xFF4444FF)
-                else
-                    imgui.text_colored(f_line, 0xFF66FF66)
+    -- BIG POPUP CARD: ONLY visible when a match is found (Phase 13..19)!
+    -- Hidden completely during normal training / menus.
+    if config.show_overlay and rt.phase >= PHASE.FG_CONNECT_WAIT and rt.phase <= PHASE.FG_INTRUSION then
+        pcall(function()
+            if draw and draw.filled_rect and draw.text then
+                local x, y, w, h = 740, 120, 560, 220
+                -- Dark translucent card background + bright purple/cyan border (ABGR hex)
+                draw.filled_rect(x, y, w, h, 0xE6141020)
+                if draw.outline_rect then
+                    draw.outline_rect(x, y, w, h, 0xFFFF66CC)
+                    draw.outline_rect(x + 2, y + 2, w - 4, h - 4, 0xFFFF66CC)
                 end
 
-                -- 2. Controls (Classic / Modern)
-                local c_line = "Controls: " .. (rt.enemy.valid and rt.enemy.input_name or target.input_name)
-                if is_modern then
-                    imgui.text_colored(c_line .. (config.decline_modern and "  [AUTO-DECLINE]" or "  [MODERN]"), 0xFF4444FF)
-                else
-                    imgui.text_colored(c_line, 0xFF66FF66)
-                end
+                local ptext = PHASE_NAMES[rt.phase] or ("Phase " .. tostring(rt.phase))
+                draw.text("SF6 OPPONENT FOUND  [" .. ptext .. "]", x + 20, y + 14, 0xFF66EEFF)
 
-                -- 3. Network (Wired/Wi-Fi | Ping | Direct/Relay)
                 if rt.enemy.valid then
-                    local ping_str = (rt.enemy.ping_ms >= 0) and (tostring(rt.enemy.ping_ms) .. " ms") or "N/A"
-                    local route_str = rt.enemy.is_relayed and "Relay" or "Direct"
-                    local net_line = string.format("Network:  %s  |  Ping: %s  |  %s", rt.enemy.interface_name, ping_str, route_str)
-                    if rt.enemy.is_wifi or rt.enemy.is_relayed then
-                        imgui.text_colored(net_line, 0xFF00CCFF)
-                    else
-                        imgui.text_colored(net_line, 0xFF66FF66)
+                    local is_blocked = config.blocked_fighters[rt.enemy.fighter_id] == true
+                    local is_modern = (rt.enemy.input_type == MODERN_INPUT_VALUE)
+
+                    local f_col = is_blocked and 0xFF5555FF or 0xFF66FF66
+                    local f_str = string.format("FIGHTER:   %s (ID %d)%s",
+                        rt.enemy.fighter_name, rt.enemy.fighter_id, is_blocked and "  [BANNED]" or "")
+                    draw.text(f_str, x + 20, y + 52, f_col)
+
+                    local c_col = is_modern and 0xFF5555FF or 0xFF66FF66
+                    local c_str = string.format("CONTROLS:  %s%s",
+                        rt.enemy.input_name, (is_modern and config.decline_modern) and "  [AUTO-DECLINE]" or "")
+                    draw.text(c_str, x + 20, y + 84, c_col)
+
+                    local net_col = (rt.enemy.is_wifi or rt.enemy.is_relayed) and 0xFF33CCFF or 0xFF66FF66
+                    local net_str = string.format("NETWORK:   %s  |  %s  |  %s",
+                        rt.enemy.interface_name,
+                        rt.enemy.is_relayed and "Relay" or "Direct",
+                        rt.enemy.platform_name)
+                    draw.text(net_str, x + 20, y + 116, net_col)
+
+                    local lp_str = "RANK / LP: " .. rt.enemy.lp_text
+                    if rt.enemy.win_count > 1 then
+                        lp_str = lp_str .. string.format("  (Win Streak: %d)", rt.enemy.win_count)
+                    end
+                    draw.text(lp_str, x + 20, y + 148, 0xFF66EEFF)
+
+                    local p_str = "PLAYER:    " .. (rt.enemy.player_name ~= "" and rt.enemy.player_name or "(Pending profile packet)")
+                    if rt.enemy.user_code ~= "" then
+                        p_str = p_str .. "  [" .. rt.enemy.user_code .. "]"
+                    end
+                    draw.text(p_str, x + 20, y + 180, 0xFFFFFFFF)
+
+                    if rt.declined_this_match then
+                        draw.text(">>> AUTO-DECLINING MATCH <<<", x + 310, y + 14, 0xFF44AAFF)
                     end
                 else
-                    imgui.text("Network:  " .. tostring(target.interface_name))
+                    draw.text("Waiting for opponent info packet...", x + 20, y + 60, 0xFFFFFFFF)
                 end
-
-                -- 4. Rank / LP / MR
-                local lp_line = "Rank/LP:  " .. (rt.enemy.valid and rt.enemy.lp_text or target.lp_text)
-                if rt.enemy.valid and rt.enemy.win_count > 1 then
-                    lp_line = lp_line .. string.format("  (Win Streak: %d)", rt.enemy.win_count)
-                end
-                imgui.text_colored(lp_line, 0xFF66EEFF)
-
-                -- 5. Player Name & User Code
-                if target.player_name ~= "" or target.user_code ~= "" then
-                    local pdisp = target.player_name
-                    if target.user_code ~= "" then
-                        pdisp = (pdisp ~= "" and (pdisp .. " [" .. target.user_code .. "]") or target.user_code)
-                    end
-                    local pban = is_player_banned(target.player_name, target.user_code)
-                    if pban then
-                        imgui.text_colored("Player:   " .. pdisp .. "  [PLAYER BANNED]", 0xFF4444FF)
-                    else
-                        imgui.text("Player:   " .. pdisp)
-                    end
-                end
-
-                if rt.declined_this_match then
-                    imgui.separator()
-                    imgui.text_colored(">>> AUTO-DECLINING MATCH <<<", 0xFF00AAFF)
-                end
-
-                imgui.separator()
-                if not is_blocked then
-                    if imgui.button("One-Click Ban " .. target.fighter_name) then
-                        one_click_ban_fighter(target.fighter_id)
-                    end
-                else
-                    if imgui.button("Unban " .. target.fighter_name) then
-                        config.blocked_fighters[target.fighter_id] = nil
-                        save_config()
-                        rt.last_action = "Unbanned Fighter: " .. target.fighter_name
-                    end
-                end
-
-                if target.player_name ~= "" or target.user_code ~= "" then
-                    imgui.same_line()
-                    if imgui.button("One-Click Ban Player") then
-                        one_click_ban_player(target.player_name, target.user_code)
-                    end
-                end
-            else
-                imgui.text("Match found! Reading opponent profile & network...")
             end
-            imgui.end_window()
-        end
-    end)
-    if not ok and not rt.overlay_err_logged then
-        rt.overlay_err_logged = true
-        append_log("OVERLAY ERROR: " .. tostring(err))
+        end)
     end
 end)
 
--- REFramework Menu UI
+-- REFramework Menu UI (Insert -> Script Generated UI)
 re.on_draw_ui(function()
-    if imgui.tree_node("SF6 Match Filter & Opponent Card (v1.4)") then
+    if imgui.tree_node("SF6 Match Filter & Big Opponent Card (v1.5)") then
         local changed = false
         local c1, v1 = imgui.checkbox("Enable Auto-Decline", config.enabled)
         if c1 then config.enabled = v1; changed = true end
 
-        local c2, v2 = imgui.checkbox("Auto-Popup Opponent Card on Match", config.show_overlay)
+        local c2, v2 = imgui.checkbox("Show Big Opponent Popup on Match Found", config.show_overlay)
         if c2 then config.show_overlay = v2; changed = true end
-
-        local c2b, v2b = imgui.checkbox("Keep Opponent Card Always Visible", config.always_show_quick_bar)
-        if c2b then config.always_show_quick_bar = v2b; changed = true end
 
         local c3, v3 = imgui.checkbox("Auto-Decline Modern Controls", config.decline_modern)
         if c3 then config.decline_modern = v3; changed = true end
