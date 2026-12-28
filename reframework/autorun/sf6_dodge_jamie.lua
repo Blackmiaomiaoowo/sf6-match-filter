@@ -1,16 +1,14 @@
 -- ============================================================================
--- SF6 Match Filter & Opponent Card Overlay (v1.3)
+-- SF6 Match Filter & Opponent Card Overlay (v1.4)
 -- Open-Source REFramework Lua Plugin for Street Fighter 6 (MIT License)
 --
--- Features:
---   1. Auto-pops an Opponent Card window as soon as a match is found showing:
---      - Fighter Name & ID, Player Name (FId), User Code (ShortId), Win Streak
---      - Control Type: Classic / Modern / Dynamic (from EConfigInputType)
---      - Network: Wired / Wi-Fi (InterfaceType), Ping (ms), Direct / Relay
---      - Rank Points: LP / MR (from MsgLeaguePoint)
---   2. Auto-Decline Filters: Custom Character Ban List (Jamie ID=3 ON by default),
---      Modern Controls (ON by default), Wi-Fi, Relayed Connections, Custom Players.
---   3. One-Click Custom Ban directly on the Opponent Card or from the menu.
+-- v1.4 Fixes:
+--   - Fixed REFramework Lua ImGui overlay call (Vector2f.new instead of table,
+--     removed unsupported set_next_window_bg_alpha, added error logging).
+--   - Shows a 5-second startup preview card right after Reset Scripts so you
+--     can immediately verify and position the Opponent Card window.
+--   - Continuously refreshes Player Name (FId), LP/MR (LeaguePoint), and Ping
+--     as network profile packets arrive during confirmation.
 -- ============================================================================
 
 local CONFIG_PATH = "dodge_jamie/config.json"
@@ -120,6 +118,8 @@ local config = {
 local rt = {
     tick = 0,
     phase = 0,
+    preview_until_time = os.clock() + 5.0,
+    overlay_err_logged = false,
     last_matching_id = "",
     declined_this_match = false,
     decline_attempt_tick = 0,
@@ -144,7 +144,8 @@ local rt = {
         ping_ms = -1,
         win_count = 0,
         lp_text = "N/A",
-        logged_this_match = false
+        logged_this_match = false,
+        logged_profile_this_match = false
     },
     last_enemy = {
         valid = false,
@@ -271,7 +272,7 @@ local function inspect_startup_enums()
     local pl_map, pl_str = read_enum_table("app.network.api.Enum.PlatformId")
     PLATFORM_NAMES = pl_map
 
-    append_log("=== INIT SF6 Match Filter & Opponent Card v1.3 ===")
+    append_log("=== INIT SF6 Match Filter & Opponent Card v1.4 ===")
     append_log("InterfaceType: " .. if_str)
     append_log("PlatformId: " .. pl_str)
 end
@@ -551,6 +552,10 @@ local function read_enemy_info()
                 rt.enemy.fighter_name, fid, rt.enemy.input_name, input_type,
                 rt.enemy.interface_name, relayed and "Relay" or "Direct", ping_ms,
                 lp_text, pname, ucode))
+        elseif not rt.enemy.logged_profile_this_match and (pname ~= "" or lp_text ~= "N/A") then
+            rt.enemy.logged_profile_this_match = true
+            append_log(string.format("PROFILE ARRIVED | player=%s(%s) | lp=%s | net=%s/%dms",
+                pname, ucode, lp_text, rt.enemy.interface_name, ping_ms))
         end
     end
 
@@ -664,12 +669,14 @@ re.on_frame(function()
             rt.decline_attempt_tick = 0
             rt.enemy.valid = false
             rt.enemy.logged_this_match = false
+            rt.enemy.logged_profile_this_match = false
         end
 
         if phase == PHASE.IDLE or phase == PHASE.MATCHMAKE or phase == PHASE.ABORT then
             rt.declined_this_match = false
             rt.enemy.valid = false
             rt.enemy.logged_this_match = false
+            rt.enemy.logged_profile_this_match = false
             return
         end
 
@@ -693,15 +700,22 @@ end)
 -- Auto-popup Opponent Card Window whenever a match is found (Phase 13..19)
 re.on_frame(function()
     local match_active = (rt.phase >= PHASE.FG_CONNECT_WAIT and rt.phase <= PHASE.FG_INTRUSION)
+    local in_startup_preview = (os.clock() < rt.preview_until_time)
     if not config.show_overlay then return end
-    if not match_active and not config.always_show_quick_bar then return end
+    if not match_active and not config.always_show_quick_bar and not in_startup_preview then return end
 
-    pcall(function()
-        imgui.set_next_window_pos({40, 40}, 4)
-        imgui.set_next_window_bg_alpha(0.88)
+    local ok, err = pcall(function()
+        if Vector2f and Vector2f.new then
+            imgui.set_next_window_pos(Vector2f.new(40, 40), 4)
+        end
         local flags = 64 + 32 -- AlwaysAutoResize | NoCollapse
         if imgui.begin_window("SF6 Opponent Card", true, flags) then
             local ptext = PHASE_NAMES[rt.phase] or ("Phase " .. tostring(rt.phase))
+            if in_startup_preview and not match_active then
+                imgui.text_colored("SF6 Opponent Card v1.4 - ACTIVE (5s Preview)", 0xFF66FF66)
+                imgui.text("Auto-Decline: Jamie + Modern ON | Drag window to reposition")
+                imgui.separator()
+            end
             imgui.text("Status: " .. ptext .. (config.enabled and "  [Auto-Decline ON]" or "  [Auto-Decline OFF]"))
             imgui.separator()
 
@@ -791,11 +805,15 @@ re.on_frame(function()
             imgui.end_window()
         end
     end)
+    if not ok and not rt.overlay_err_logged then
+        rt.overlay_err_logged = true
+        append_log("OVERLAY ERROR: " .. tostring(err))
+    end
 end)
 
 -- REFramework Menu UI
 re.on_draw_ui(function()
-    if imgui.tree_node("SF6 Match Filter & Opponent Card (v1.3)") then
+    if imgui.tree_node("SF6 Match Filter & Opponent Card (v1.4)") then
         local changed = false
         local c1, v1 = imgui.checkbox("Enable Auto-Decline", config.enabled)
         if c1 then config.enabled = v1; changed = true end
