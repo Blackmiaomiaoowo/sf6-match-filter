@@ -407,7 +407,7 @@ struct FilterConfig {
 impl Default for FilterConfig {
     fn default() -> Self {
         let mut bf = HashSet::new();
-        bf.insert(3); // Jamie banned by default
+        bf.insert(21); // Jamie (esf021) banned by default
         Self {
             enabled: true,
             decline_modern: true,
@@ -434,38 +434,39 @@ static G_DECLINE_TICK: AtomicI32 = AtomicI32::new(0);
 static G_LAST_PHASE: AtomicI32 = AtomicI32::new(-1);
 static G_LAST_LOGGED_DIAG_PHASE: AtomicI32 = AtomicI32::new(-1);
 
+// Verified against live SF6 v2.510.0 binary (5=Manon, 10=Ken, 21=Jamie)
 fn fighter_cn_name(id: i32) -> &'static str {
     match id {
         1 => "隆 (Ryu)",
         2 => "卢克 (Luke)",
-        3 => "杰米 (Jamie)",
-        4 => "金佰莉 (Kimberly)",
-        5 => "春丽 (Chun-Li)",
-        6 => "玛侬 (Manon)",
-        7 => "桑吉尔夫 (Zangief)",
-        8 => "JP",
-        9 => "达尔西姆 (Dhalsim)",
-        10 => "嘉米 (Cammy)",
-        11 => "肯 (Ken)",
-        12 => "迪·杰 (Dee Jay)",
-        13 => "莉莉 (Lily)",
-        14 => "阿鬼 (A.K.I.)",
-        15 => "拉希德 (Rashid)",
-        16 => "布兰卡 (Blanka)",
-        17 => "蛛俐 (Juri)",
-        18 => "玛丽莎 (Marisa)",
-        19 => "古烈 (Guile)",
+        3 => "金佰莉 (Kimberly)",
+        4 => "春丽 (Chun-Li)",
+        5 => "曼侬 (Manon)",
+        6 => "桑吉尔夫 (Zangief)",
+        7 => "JP",
+        8 => "达尔西姆 (Dhalsim)",
+        9 => "嘉米 (Cammy)",
+        10 => "肯 (Ken)",
+        11 => "迪·杰 (Dee Jay)",
+        12 => "莉莉 (Lily)",
+        13 => "阿鬼 (A.K.I.)",
+        14 => "拉希德 (Rashid)",
+        15 => "布兰卡 (Blanka)",
+        16 => "蛛俐 (Juri)",
+        17 => "玛丽莎 (Marisa)",
+        18 => "古烈 (Guile)",
+        19 => "艾德 (Ed)",
         20 => "本田 (E. Honda)",
-        21 => "豪鬼 (Akuma)",
-        22 => "艾德 (Ed)",
-        23 => "维加 (M. Bison)",
-        24 => "特瑞 (Terry)",
-        25 => "不知火舞 (Mai)",
-        26 => "艾琳娜 (Elena)",
-        27 => "沙加特 (Sagat)",
-        28 => "深红毒蛇 (C. Viper)",
-        29 => "阿历克斯 (Alex)",
-        30 => "英格丽德 (Ingrid)",
+        21 => "杰米 (Jamie)",
+        22 => "豪鬼 (Akuma)",
+        26 => "维加 (M. Bison)",
+        27 => "特瑞 (Terry)",
+        28 => "不知火舞 (Mai)",
+        29 => "艾琳娜 (Elena)",
+        30 => "沙加特 (Sagat)",
+        31 => "深红毒蛇 (C. Viper)",
+        32 => "阿历克斯 (Alex)",
+        33 => "英格丽德 (Ingrid)",
         _ => "未知角色",
     }
 }
@@ -625,6 +626,15 @@ unsafe fn read_field_obj_td(
     } else {
         (*(raw as *const *mut c_void), ftd, false)
     }
+}
+
+unsafe fn read_field_i8_td(obj: *mut c_void, td: REFrameworkTypeDefinitionHandle, is_vt: bool, field_name: &str, default: i32) -> i32 {
+    if obj.is_null() || td.is_null() { return default; }
+    let f = find_field(td, field_name);
+    if f.is_null() { return default; }
+    let raw = ((*(*G_SDK).field).get_data_raw)(f, obj, is_vt);
+    if raw.is_null() { return default; }
+    *(raw as *const i8) as i32
 }
 
 unsafe fn read_field_i32_td(obj: *mut c_void, td: REFrameworkTypeDefinitionHandle, is_vt: bool, field_name: &str, default: i32) -> i32 {
@@ -802,7 +812,9 @@ unsafe fn read_member_fields(member: REFrameworkManagedObjectHandle) -> MemberDa
         } else {
             out.fid
         };
-        out.input_type = read_field_i32_td(setting, std_use, s_vt, "InputType", -1);
+        // EConfigInputType is a 1-byte enum (i8), adjacent to IsNegativeEdge:bool!
+        // Reading i32 previously grabbed IsNegativeEdge in the upper byte (e.g. 0x0101 = 257).
+        out.input_type = read_field_i8_td(setting, std_use, s_vt, "InputType", -1);
     }
 
     if !profile.is_null() {
@@ -1101,7 +1113,7 @@ unsafe fn ensure_portrait_loaded(fighter_id: i32) {
     if fighter_id <= 0 { return; }
 
     let mut p = data_dir();
-    p.push("portraits");
+    p.push("portraits_v2");
     p.push(format!("{}.png", fighter_id));
     if p.exists() {
         let w = to_wide(&p.to_string_lossy());
