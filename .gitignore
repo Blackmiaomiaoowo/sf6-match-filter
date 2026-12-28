@@ -2,3 +2,6 @@
 config.json
 .DS_Store
 Thumbs.db
+
+native_plugin/target/
+

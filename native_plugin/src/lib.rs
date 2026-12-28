@@ -1,0 +1,1291 @@
+// ============================================================================
+// SF6 Match Filter & Big Opponent Card (Native REFramework Plugin - Rust DLL)
+// Placed in: <Street Fighter 6>/reframework/plugins/sf6_match_filter.dll
+//
+// Why Native Plugin (.dll) instead of Lua (.lua)?
+//   REFramework for Street Fighter 6 automatically unloads all autorun/*.lua
+//   scripts when an online match is detected ("Online match detected. Existing
+//   scripts have been unloaded."). Native C-ABI plugins in reframework/plugins/
+//   stay loaded throughout matchmaking and confirmation!
+//
+// Features:
+//   - Completely hidden during normal training / menus.
+//   - Auto-pops a large, crisp, Chinese-capable native Win32 topmost card
+//     window (no focus steal!) as soon as an online match is found.
+//   - Shows Fighter, Controls (Classic/Modern), Network (Wired/Wi-Fi +
+//     Direct/Relay + Platform), Rank/LP/MR, Win Streak, and Player Name/ID.
+//   - Auto-declines Jamie (ID 3), Modern Controls (InputType 1), and any
+//     custom banned characters or players via native UIWidget_MatchingSelect.
+//   - One-Click Ban buttons right on the popup card (saved to plugin_config.ini).
+// ============================================================================
+
+#![allow(non_camel_case_types, non_snake_case, dead_code)]
+
+use std::collections::HashSet;
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CString};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Mutex;
+use std::thread;
+
+// ============================================================================
+// 1. Official REFramework C ABI bindings (matched 1:1 against API.h)
+// ============================================================================
+
+type REFrameworkResult = c_int;
+type REFrameworkTypeDefinitionHandle = *mut c_void;
+type REFrameworkMethodHandle = *mut c_void;
+type REFrameworkFieldHandle = *mut c_void;
+type REFrameworkPropertyHandle = *mut c_void;
+type REFrameworkManagedObjectHandle = *mut c_void;
+type REFrameworkTDBHandle = *mut c_void;
+type REFrameworkResourceManagerHandle = *mut c_void;
+type REFrameworkVMContextHandle = *mut c_void;
+type REFrameworkTypeInfoHandle = *mut c_void;
+type REFrameworkReflectionPropertyHandle = *mut c_void;
+type REFrameworkReflectionMethodHandle = *mut c_void;
+type REFrameworkModuleHandle = *mut c_void;
+
+type REFOnPreApplicationEntryCb = extern "C" fn();
+type REFOnPostApplicationEntryCb = extern "C" fn();
+
+#[repr(C)]
+pub struct REFrameworkPluginVersion {
+    pub major: c_int,
+    pub minor: c_int,
+    pub patch: c_int,
+    pub game_name: *const c_char,
+}
+
+#[repr(C)]
+pub struct REFrameworkPluginFunctions {
+    pub on_lua_state_created: *const c_void,
+    pub on_lua_state_destroyed: *const c_void,
+    pub on_present: extern "C" fn(extern "C" fn()) -> bool,
+    pub on_pre_application_entry: extern "C" fn(*const c_char, REFOnPreApplicationEntryCb) -> bool,
+    pub on_post_application_entry: extern "C" fn(*const c_char, REFOnPostApplicationEntryCb) -> bool,
+    pub lock_lua: *const c_void,
+    pub unlock_lua: *const c_void,
+    pub on_device_reset: *const c_void,
+    pub on_message: *const c_void,
+    pub log_error: *const c_void,
+    pub log_warn: *const c_void,
+    pub log_info: *const c_void,
+    pub is_drawing_ui: extern "C" fn() -> bool,
+    pub create_script_state: *const c_void,
+    pub delete_script_state: *const c_void,
+    pub on_imgui_frame: *const c_void,
+    pub on_imgui_draw_ui: *const c_void,
+    pub on_pre_gui_draw_element: *const c_void,
+}
+
+#[repr(C)]
+pub struct REFrameworkTDBTypeDefinition {
+    pub get_index: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub get_size: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub get_valuetype_size: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub get_fqn: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub get_name: extern "C" fn(REFrameworkTypeDefinitionHandle) -> *const c_char,
+    pub get_namespace: extern "C" fn(REFrameworkTypeDefinitionHandle) -> *const c_char,
+    pub get_full_name: extern "C" fn(REFrameworkTypeDefinitionHandle, *mut c_char, c_uint, *mut c_uint) -> REFrameworkResult,
+    pub has_fieldptr_offset: extern "C" fn(REFrameworkTypeDefinitionHandle) -> bool,
+    pub get_fieldptr_offset: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_int,
+    pub get_num_methods: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub get_num_fields: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub get_num_properties: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub is_derived_from: *const c_void,
+    pub is_derived_from_by_name: *const c_void,
+    pub is_valuetype: extern "C" fn(REFrameworkTypeDefinitionHandle) -> bool,
+    pub is_enum: extern "C" fn(REFrameworkTypeDefinitionHandle) -> bool,
+    pub is_by_ref: extern "C" fn(REFrameworkTypeDefinitionHandle) -> bool,
+    pub is_pointer: extern "C" fn(REFrameworkTypeDefinitionHandle) -> bool,
+    pub is_primitive: extern "C" fn(REFrameworkTypeDefinitionHandle) -> bool,
+    pub get_vm_obj_type: extern "C" fn(REFrameworkTypeDefinitionHandle) -> c_uint,
+    pub find_method: extern "C" fn(REFrameworkTypeDefinitionHandle, *const c_char) -> REFrameworkMethodHandle,
+    pub find_field: extern "C" fn(REFrameworkTypeDefinitionHandle, *const c_char) -> REFrameworkFieldHandle,
+    pub find_property: *const c_void,
+    pub get_methods: extern "C" fn(REFrameworkTypeDefinitionHandle, *mut REFrameworkMethodHandle, c_uint, *mut c_uint) -> REFrameworkResult,
+    pub get_fields: extern "C" fn(REFrameworkTypeDefinitionHandle, *mut REFrameworkFieldHandle, c_uint, *mut c_uint) -> REFrameworkResult,
+    pub get_instance: *const c_void,
+    pub create_instance_deprecated: *const c_void,
+    pub create_instance: *const c_void,
+    pub get_parent_type: extern "C" fn(REFrameworkTypeDefinitionHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_declaring_type: extern "C" fn(REFrameworkTypeDefinitionHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_underlying_type: extern "C" fn(REFrameworkTypeDefinitionHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_type_info: *const c_void,
+    pub get_runtime_type: *const c_void,
+}
+
+#[repr(C, packed)]
+pub struct InvokeRet {
+    pub bytes: [u8; 128],
+    pub exception_thrown: bool,
+}
+
+impl InvokeRet {
+    fn zeroed() -> Self {
+        Self {
+            bytes: [0u8; 128],
+            exception_thrown: false,
+        }
+    }
+    fn as_ptr(&self) -> *mut c_void {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&self.bytes[0..8]);
+        usize::from_le_bytes(arr) as *mut c_void
+    }
+    fn as_i32(&self) -> i32 {
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(&self.bytes[0..4]);
+        i32::from_le_bytes(arr)
+    }
+    fn as_bool(&self) -> bool {
+        self.bytes[0] != 0
+    }
+}
+
+#[repr(C)]
+pub struct REFrameworkTDBMethod {
+    pub invoke: extern "C" fn(REFrameworkMethodHandle, *mut c_void, *mut *mut c_void, c_uint, *mut c_void, c_uint) -> REFrameworkResult,
+    pub get_function: extern "C" fn(REFrameworkMethodHandle) -> *mut c_void,
+    pub get_name: extern "C" fn(REFrameworkMethodHandle) -> *const c_char,
+    pub get_declaring_type: extern "C" fn(REFrameworkMethodHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_return_type: extern "C" fn(REFrameworkMethodHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_num_params: extern "C" fn(REFrameworkMethodHandle) -> c_uint,
+}
+
+#[repr(C)]
+pub struct REFrameworkTDBField {
+    pub get_name: extern "C" fn(REFrameworkFieldHandle) -> *const c_char,
+    pub get_declaring_type: extern "C" fn(REFrameworkFieldHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_type: extern "C" fn(REFrameworkFieldHandle) -> REFrameworkTypeDefinitionHandle,
+    pub get_offset_from_base: extern "C" fn(REFrameworkFieldHandle) -> c_uint,
+    pub get_offset_from_fieldptr: extern "C" fn(REFrameworkFieldHandle) -> c_uint,
+    pub get_flags: extern "C" fn(REFrameworkFieldHandle) -> c_uint,
+    pub is_static: extern "C" fn(REFrameworkFieldHandle) -> bool,
+    pub is_literal: extern "C" fn(REFrameworkFieldHandle) -> bool,
+    pub get_init_data: extern "C" fn(REFrameworkFieldHandle) -> *mut c_void,
+    pub get_data_raw: extern "C" fn(REFrameworkFieldHandle, *mut c_void, bool) -> *mut c_void,
+    pub get_index: extern "C" fn(REFrameworkFieldHandle) -> c_uint,
+}
+
+#[repr(C)]
+pub struct REFrameworkTDB {
+    pub get_num_types: extern "C" fn(REFrameworkTDBHandle) -> c_uint,
+    pub get_num_methods: extern "C" fn(REFrameworkTDBHandle) -> c_uint,
+    pub get_num_fields: extern "C" fn(REFrameworkTDBHandle) -> c_uint,
+    pub get_num_properties: extern "C" fn(REFrameworkTDBHandle) -> c_uint,
+    pub get_strings_size: extern "C" fn(REFrameworkTDBHandle) -> c_uint,
+    pub get_raw_data_size: extern "C" fn(REFrameworkTDBHandle) -> c_uint,
+    pub get_string_database: extern "C" fn(REFrameworkTDBHandle) -> *const c_char,
+    pub get_raw_database: extern "C" fn(REFrameworkTDBHandle) -> *mut u8,
+    pub get_type: extern "C" fn(REFrameworkTDBHandle, c_uint) -> REFrameworkTypeDefinitionHandle,
+    pub find_type: extern "C" fn(REFrameworkTDBHandle, *const c_char) -> REFrameworkTypeDefinitionHandle,
+    pub find_type_by_fqn: extern "C" fn(REFrameworkTDBHandle, c_uint) -> REFrameworkTypeDefinitionHandle,
+    pub get_method: extern "C" fn(REFrameworkTDBHandle, c_uint) -> REFrameworkMethodHandle,
+    pub find_method: extern "C" fn(REFrameworkTDBHandle, *const c_char, *const c_char) -> REFrameworkMethodHandle,
+    pub get_field: extern "C" fn(REFrameworkTDBHandle, c_uint) -> REFrameworkFieldHandle,
+    pub find_field: extern "C" fn(REFrameworkTDBHandle, *const c_char, *const c_char) -> REFrameworkFieldHandle,
+}
+
+#[repr(C)]
+pub struct REFrameworkManagedObject {
+    pub add_ref: extern "C" fn(REFrameworkManagedObjectHandle),
+    pub release: extern "C" fn(REFrameworkManagedObjectHandle),
+    pub get_type_definition: extern "C" fn(REFrameworkManagedObjectHandle) -> REFrameworkTypeDefinitionHandle,
+    pub is_managed_object: extern "C" fn(*mut c_void) -> bool,
+}
+
+#[repr(C)]
+pub struct REFrameworkSDKFunctions {
+    pub get_tdb: extern "C" fn() -> REFrameworkTDBHandle,
+    pub get_resource_manager: extern "C" fn() -> REFrameworkResourceManagerHandle,
+    pub get_vm_context: extern "C" fn() -> REFrameworkVMContextHandle,
+    pub typeof_: extern "C" fn(*const c_char) -> REFrameworkManagedObjectHandle,
+    pub get_managed_singleton: extern "C" fn(*const c_char) -> REFrameworkManagedObjectHandle,
+    pub get_native_singleton: extern "C" fn(*const c_char) -> *mut c_void,
+}
+
+#[repr(C)]
+pub struct REFrameworkSDKData {
+    pub functions: *const REFrameworkSDKFunctions,
+    pub tdb: *const REFrameworkTDB,
+    pub type_definition: *const REFrameworkTDBTypeDefinition,
+    pub method: *const REFrameworkTDBMethod,
+    pub field: *const REFrameworkTDBField,
+    pub property: *const c_void,
+    pub managed_object: *const REFrameworkManagedObject,
+}
+
+#[repr(C)]
+pub struct REFrameworkPluginInitializeParam {
+    pub reframework_module: *mut c_void,
+    pub version: *const REFrameworkPluginVersion,
+    pub functions: *const REFrameworkPluginFunctions,
+    pub renderer_data: *const c_void,
+    pub sdk: *const REFrameworkSDKData,
+}
+
+// ============================================================================
+// 2. Win32 Native GUI FFI (Zero external crates, crisp Chinese font support!)
+// ============================================================================
+
+type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HBRUSH = *mut c_void;
+type HFONT = *mut c_void;
+type HDC = *mut c_void;
+type HMENU = *mut c_void;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+
+#[repr(C)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct PAINTSTRUCT {
+    hdc: HDC,
+    fErase: i32,
+    rcPaint: RECT,
+    fRestore: i32,
+    fIncUpdate: i32,
+    rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct MSG {
+    hwnd: HWND,
+    message: u32,
+    wParam: WPARAM,
+    lParam: LPARAM,
+    time: u32,
+    pt: POINT,
+    lPrivate: u32,
+}
+
+type WNDPROC = extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+
+#[repr(C)]
+struct WNDCLASSEXW {
+    cbSize: u32,
+    style: u32,
+    lpfnWndProc: WNDPROC,
+    cbClsExtra: i32,
+    cbWndExtra: i32,
+    hInstance: HINSTANCE,
+    hIcon: *mut c_void,
+    hCursor: *mut c_void,
+    hbrBackground: HBRUSH,
+    lpszMenuName: *const u16,
+    lpszClassName: *const u16,
+    hIconSm: *mut c_void,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+    fn CreateWindowExW(
+        dwExStyle: u32, lpClassName: *const u16, lpWindowName: *const u16, dwStyle: u32,
+        x: i32, y: i32, nWidth: i32, nHeight: i32,
+        hWndParent: HWND, hMenu: HMENU, hInstance: HINSTANCE, lpParam: *mut c_void,
+    ) -> HWND;
+    fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> i32;
+    fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: i32) -> i32;
+    fn UpdateWindow(hWnd: HWND) -> i32;
+    fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> i32;
+    fn TranslateMessage(lpMsg: *const MSG) -> i32;
+    fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
+    fn DefWindowProcW(hWnd: HWND, Msg: u32, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+    fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> i32;
+    fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    fn FrameRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
+    fn DrawTextW(hdc: HDC, lpchText: *const u16, cchText: i32, lprc: *mut RECT, format: u32) -> i32;
+    fn GetSystemMetrics(nIndex: i32) -> i32;
+    fn SetTimer(hWnd: HWND, nIDEvent: usize, uElapse: u32, lpTimerFunc: *const c_void) -> usize;
+    fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> *mut c_void;
+    fn SetLayeredWindowAttributes(hwnd: HWND, crKey: u32, bAlpha: u8, dwFlags: u32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateSolidBrush(color: u32) -> HBRUSH;
+    fn DeleteObject(ho: *mut c_void) -> i32;
+    fn CreateFontW(
+        cHeight: i32, cWidth: i32, cEscapement: i32, cOrientation: i32, cWeight: i32,
+        bItalic: u32, bUnderline: u32, bStrikeOut: u32, iCharSet: u32,
+        iOutPrecision: u32, iClipPrecision: u32, iQuality: u32, iPitchAndFamily: u32,
+        pszFaceName: *const u16,
+    ) -> HFONT;
+    fn SelectObject(hdc: HDC, h: *mut c_void) -> *mut c_void;
+    fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+    fn SetTextColor(hdc: HDC, color: u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+}
+
+const WS_POPUP: u32 = 0x80000000;
+const WS_EX_TOPMOST: u32 = 0x00000008;
+const WS_EX_TOOLWINDOW: u32 = 0x00000080;
+const WS_EX_LAYERED: u32 = 0x00080000;
+const WS_EX_NOACTIVATE: u32 = 0x08000000;
+const LWA_ALPHA: u32 = 0x00000002;
+const SW_HIDE: i32 = 0;
+const SW_SHOWNOACTIVATE: i32 = 4;
+const WM_PAINT: u32 = 0x000F;
+const WM_TIMER: u32 = 0x0113;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_MOUSEACTIVATE: u32 = 0x0021;
+const MA_NOACTIVATE: LRESULT = 3;
+const TRANSPARENT: i32 = 1;
+const DT_LEFT: u32 = 0x00000000;
+const DT_CENTER: u32 = 0x00000001;
+const DT_VCENTER: u32 = 0x00000004;
+const DT_SINGLELINE: u32 = 0x00000020;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+// ============================================================================
+// 3. Global State, Fighter Names, Config & Logging
+// ============================================================================
+
+#[derive(Clone, Default)]
+struct OpponentSnapshot {
+    active: bool,
+    phase: i32,
+    fighter_id: i32,
+    input_type: i32,
+    interface_type: i32,
+    platform_id: i32,
+    is_relayed: bool,
+    win_count: i32,
+    lp_text: String,
+    player_name: String,
+    user_code: String,
+    auto_declined: bool,
+    decline_reason: String,
+}
+
+struct FilterConfig {
+    enabled: bool,
+    decline_modern: bool,
+    decline_wifi: bool,
+    decline_relay: bool,
+    blocked_fighters: HashSet<i32>,
+    blocked_players: HashSet<String>,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        let mut bf = HashSet::new();
+        bf.insert(3); // Jamie banned by default
+        Self {
+            enabled: true,
+            decline_modern: true,
+            decline_wifi: false,
+            decline_relay: false,
+            blocked_fighters: bf,
+            blocked_players: HashSet::new(),
+        }
+    }
+}
+
+struct SharedState {
+    snap: OpponentSnapshot,
+    cfg: FilterConfig,
+    dirty_ui: bool,
+    request_decline_now: bool,
+}
+
+static mut G_SDK: *const REFrameworkSDKData = ptr::null();
+static G_STATE: Mutex<Option<SharedState>> = Mutex::new(None);
+static G_TICK: AtomicI32 = AtomicI32::new(0);
+static G_DECLINED_THIS_MATCH: AtomicBool = AtomicBool::new(false);
+static G_DECLINE_TICK: AtomicI32 = AtomicI32::new(0);
+static G_LAST_PHASE: AtomicI32 = AtomicI32::new(-1);
+static G_LOGGED_MATCH: AtomicBool = AtomicBool::new(false);
+
+fn fighter_cn_name(id: i32) -> &'static str {
+    match id {
+        1 => "隆 (Ryu)",
+        2 => "卢克 (Luke)",
+        3 => "杰米 (Jamie)",
+        4 => "金佰莉 (Kimberly)",
+        5 => "春丽 (Chun-Li)",
+        6 => "玛侬 (Manon)",
+        7 => "桑吉尔夫 (Zangief)",
+        8 => "JP",
+        9 => "达尔西姆 (Dhalsim)",
+        10 => "嘉米 (Cammy)",
+        11 => "肯 (Ken)",
+        12 => "迪·杰 (Dee Jay)",
+        13 => "莉莉 (Lily)",
+        14 => "阿鬼 (A.K.I.)",
+        15 => "拉希德 (Rashid)",
+        16 => "布兰卡 (Blanka)",
+        17 => "蛛俐 (Juri)",
+        18 => "玛丽莎 (Marisa)",
+        19 => "古烈 (Guile)",
+        20 => "本田 (E. Honda)",
+        21 => "豪鬼 (Akuma)",
+        22 => "艾德 (Ed)",
+        23 => "维加 (M. Bison)",
+        24 => "特瑞 (Terry)",
+        25 => "不知火舞 (Mai)",
+        26 => "艾琳娜 (Elena)",
+        27 => "沙加特 (Sagat)",
+        28 => "深红毒蛇 (C. Viper)",
+        29 => "阿历克斯 (Alex)",
+        30 => "英格丽德 (Ingrid)",
+        _ => "未知角色",
+    }
+}
+
+fn input_cn_name(v: i32) -> &'static str {
+    match v {
+        0 => "经典模式 (Classic)",
+        1 => "现代模式 (Modern)",
+        2 => "动态模式 (Dynamic)",
+        _ => "读取中...",
+    }
+}
+
+fn interface_cn_name(v: i32) -> &'static str {
+    match v {
+        1 => "Wi-Fi 无线",
+        2 => "有线网络 (Wired)",
+        _ => "未知网络",
+    }
+}
+
+fn platform_name(v: i32) -> &'static str {
+    match v {
+        1 => "PS4",
+        2 => "PS5",
+        3 => "XB1",
+        4 => "Xbox Series",
+        5 => "Steam",
+        _ => "未知平台",
+    }
+}
+
+fn data_dir() -> PathBuf {
+    let mut p = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    p.pop();
+    p.push("reframework");
+    p.push("data");
+    p.push("dodge_jamie");
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
+fn log_line(msg: &str) {
+    let mut p = data_dir();
+    p.push("native_plugin.log");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+fn save_config_file(cfg: &FilterConfig) {
+    let mut p = data_dir();
+    p.push("plugin_config.ini");
+    let mut fighters: Vec<i32> = cfg.blocked_fighters.iter().copied().collect();
+    fighters.sort();
+    let f_str: Vec<String> = fighters.iter().map(|x| x.to_string()).collect();
+    let p_str: Vec<String> = cfg.blocked_players.iter().cloned().collect();
+    let body = format!(
+        "enabled={}\ndecline_modern={}\ndecline_wifi={}\ndecline_relay={}\nblocked_fighters={}\nblocked_players={}\n",
+        cfg.enabled, cfg.decline_modern, cfg.decline_wifi, cfg.decline_relay,
+        f_str.join(","), p_str.join(",")
+    );
+    let _ = fs::write(p, body);
+}
+
+fn load_config_file() -> FilterConfig {
+    let mut cfg = FilterConfig::default();
+    let mut p = data_dir();
+    p.push("plugin_config.ini");
+    if let Ok(text) = fs::read_to_string(p) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                match k {
+                    "enabled" => cfg.enabled = v == "true",
+                    "decline_modern" => cfg.decline_modern = v == "true",
+                    "decline_wifi" => cfg.decline_wifi = v == "true",
+                    "decline_relay" => cfg.decline_relay = v == "true",
+                    "blocked_fighters" => {
+                        cfg.blocked_fighters.clear();
+                        for part in v.split(',') {
+                            if let Ok(id) = part.trim().parse::<i32>() {
+                                cfg.blocked_fighters.insert(id);
+                            }
+                        }
+                    }
+                    "blocked_players" => {
+                        cfg.blocked_players.clear();
+                        for part in v.split(',') {
+                            let s = part.trim().to_lowercase();
+                            if !s.is_empty() {
+                                cfg.blocked_players.insert(s);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else {
+        save_config_file(&cfg);
+    }
+    cfg
+}
+
+// ============================================================================
+// 4. REFramework SDK Helper Functions (Raw C ABI calls)
+// ============================================================================
+
+unsafe fn get_singleton(name: &str) -> REFrameworkManagedObjectHandle {
+    if G_SDK.is_null() { return ptr::null_mut(); }
+    let c = CString::new(name).unwrap();
+    ((*(*G_SDK).functions).get_managed_singleton)(c.as_ptr())
+}
+
+unsafe fn find_type(name: &str) -> REFrameworkTypeDefinitionHandle {
+    if G_SDK.is_null() { return ptr::null_mut(); }
+    let tdb = ((*(*G_SDK).functions).get_tdb)();
+    if tdb.is_null() { return ptr::null_mut(); }
+    let c = CString::new(name).unwrap();
+    ((*(*G_SDK).tdb).find_type)(tdb, c.as_ptr())
+}
+
+unsafe fn get_obj_td(obj: REFrameworkManagedObjectHandle) -> REFrameworkTypeDefinitionHandle {
+    if obj.is_null() || G_SDK.is_null() { return ptr::null_mut(); }
+    if !((*(*G_SDK).managed_object).is_managed_object)(obj) { return ptr::null_mut(); }
+    ((*(*G_SDK).managed_object).get_type_definition)(obj)
+}
+
+unsafe fn find_field(td: REFrameworkTypeDefinitionHandle, name: &str) -> REFrameworkFieldHandle {
+    if td.is_null() || G_SDK.is_null() { return ptr::null_mut(); }
+    let c = CString::new(name).unwrap();
+    ((*(*G_SDK).type_definition).find_field)(td, c.as_ptr())
+}
+
+unsafe fn find_method(td: REFrameworkTypeDefinitionHandle, name: &str) -> REFrameworkMethodHandle {
+    if td.is_null() || G_SDK.is_null() { return ptr::null_mut(); }
+    let c = CString::new(name).unwrap();
+    ((*(*G_SDK).type_definition).find_method)(td, c.as_ptr())
+}
+
+unsafe fn read_field_ptr(obj: REFrameworkManagedObjectHandle, field_name: &str) -> *mut c_void {
+    let td = get_obj_td(obj);
+    if td.is_null() { return ptr::null_mut(); }
+    let f = find_field(td, field_name);
+    if f.is_null() { return ptr::null_mut(); }
+    let raw = ((*(*G_SDK).field).get_data_raw)(f, obj, false);
+    if raw.is_null() { return ptr::null_mut(); }
+    *(raw as *const *mut c_void)
+}
+
+unsafe fn read_field_i32(obj: REFrameworkManagedObjectHandle, field_name: &str, default: i32) -> i32 {
+    let td = get_obj_td(obj);
+    if td.is_null() { return default; }
+    let f = find_field(td, field_name);
+    if f.is_null() { return default; }
+    let raw = ((*(*G_SDK).field).get_data_raw)(f, obj, false);
+    if raw.is_null() { return default; }
+    *(raw as *const i32)
+}
+
+unsafe fn read_field_u32(obj: REFrameworkManagedObjectHandle, field_name: &str, default: u32) -> u32 {
+    let td = get_obj_td(obj);
+    if td.is_null() { return default; }
+    let f = find_field(td, field_name);
+    if f.is_null() { return default; }
+    let raw = ((*(*G_SDK).field).get_data_raw)(f, obj, false);
+    if raw.is_null() { return default; }
+    *(raw as *const u32)
+}
+
+unsafe fn read_system_string(str_obj: REFrameworkManagedObjectHandle) -> String {
+    if str_obj.is_null() || G_SDK.is_null() { return String::new(); }
+    if !((*(*G_SDK).managed_object).is_managed_object)(str_obj) { return String::new(); }
+    // RE Engine 64-bit System.String layout: +0x10 = i32 length, +0x14 = UTF-16LE chars
+    let len = *((str_obj as *const u8).add(0x10) as *const i32);
+    if len <= 0 || len > 128 { return String::new(); }
+    let chars_ptr = (str_obj as *const u8).add(0x14) as *const u16;
+    let slice = std::slice::from_raw_parts(chars_ptr, len as usize);
+    String::from_utf16_lossy(slice)
+}
+
+unsafe fn invoke0(obj: REFrameworkManagedObjectHandle, method_name: &str) -> Option<InvokeRet> {
+    let td = get_obj_td(obj);
+    if td.is_null() { return None; }
+    let m = find_method(td, method_name);
+    if m.is_null() { return None; }
+    let mut ret = InvokeRet::zeroed();
+    let res = ((*(*G_SDK).method).invoke)(
+        m,
+        obj,
+        ptr::null_mut(),
+        0,
+        &mut ret as *mut InvokeRet as *mut c_void,
+        std::mem::size_of::<InvokeRet>() as c_uint,
+    );
+    if res == 0 && !ret.exception_thrown {
+        Some(ret)
+    } else {
+        None
+    }
+}
+
+unsafe fn invoke1_bool(obj: REFrameworkManagedObjectHandle, method_name: &str, val: bool) -> bool {
+    let td = get_obj_td(obj);
+    if td.is_null() { return false; }
+    let m = find_method(td, method_name);
+    if m.is_null() { return false; }
+    let mut arg: *mut c_void = (if val { 1usize } else { 0usize }) as *mut c_void;
+    let mut ret = InvokeRet::zeroed();
+    let res = ((*(*G_SDK).method).invoke)(
+        m,
+        obj,
+        &mut arg as *mut *mut c_void,
+        std::mem::size_of::<*mut c_void>() as c_uint,
+        &mut ret as *mut InvokeRet as *mut c_void,
+        std::mem::size_of::<InvokeRet>() as c_uint,
+    );
+    res == 0 && !ret.exception_thrown
+}
+
+unsafe fn invoke1_i32(obj: REFrameworkManagedObjectHandle, method_name: &str, val: i32) -> Option<InvokeRet> {
+    let td = get_obj_td(obj);
+    if td.is_null() { return None; }
+    let m = find_method(td, method_name);
+    if m.is_null() { return None; }
+    let mut arg: *mut c_void = (val as isize as usize) as *mut c_void;
+    let mut ret = InvokeRet::zeroed();
+    let res = ((*(*G_SDK).method).invoke)(
+        m,
+        obj,
+        &mut arg as *mut *mut c_void,
+        std::mem::size_of::<*mut c_void>() as c_uint,
+        &mut ret as *mut InvokeRet as *mut c_void,
+        std::mem::size_of::<InvokeRet>() as c_uint,
+    );
+    if res == 0 && !ret.exception_thrown {
+        Some(ret)
+    } else {
+        None
+    }
+}
+
+unsafe fn parse_league_point_obj(lp_obj: REFrameworkManagedObjectHandle) -> String {
+    let td = get_obj_td(lp_obj);
+    if td.is_null() { return "N/A".to_string(); }
+    let mut fields = [ptr::null_mut::<c_void>(); 32];
+    let mut count: c_uint = 0;
+    let res = ((*(*G_SDK).type_definition).get_fields)(
+        td,
+        fields.as_mut_ptr(),
+        (fields.len() * std::mem::size_of::<REFrameworkFieldHandle>()) as c_uint,
+        &mut count,
+    );
+    if res != 0 || count == 0 { return "N/A".to_string(); }
+
+    let mut lp_val: Option<i32> = None;
+    let mut mr_val: Option<i32> = None;
+    let mut fallback: Vec<String> = Vec::new();
+
+    for i in 0..(count as usize).min(fields.len()) {
+        let f = fields[i];
+        if f.is_null() || ((*(*G_SDK).field).is_static)(f) { continue; }
+        let name_ptr = ((*(*G_SDK).field).get_name)(f);
+        if name_ptr.is_null() { continue; }
+        let fname = std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().to_lowercase();
+        let raw = ((*(*G_SDK).field).get_data_raw)(f, lp_obj, false);
+        if raw.is_null() { continue; }
+        let v = *(raw as *const i32);
+        if fname.contains("master") || fname == "mr" || fname.contains("rate") {
+            if v > 0 { mr_val = Some(v); }
+        } else if fname.contains("point") || fname == "lp" {
+            if v >= 0 { lp_val = Some(v); }
+        } else if v > 0 && v < 10_000_000 && fallback.len() < 2 {
+            fallback.push(format!("{}={}", fname, v));
+        }
+    }
+
+    match (lp_val, mr_val) {
+        (Some(lp), Some(mr)) => format!("{} LP / {} MR", lp, mr),
+        (Some(lp), None) => format!("{} LP", lp),
+        (None, Some(mr)) => format!("{} MR", mr),
+        (None, None) => {
+            if !fallback.is_empty() { fallback.join(", ") } else { "未定级 / 0 LP".to_string() }
+        }
+    }
+}
+
+unsafe fn execute_decline(mm: REFrameworkManagedObjectHandle, reason: &str) {
+    let mut via = "none";
+    let ui_ctrl = read_field_ptr(mm, "UIMatchingCtrl");
+    if !ui_ctrl.is_null() {
+        if let Some(sel_ret) = invoke0(ui_ctrl, "get_MatchingSelect") {
+            let sel = sel_ret.as_ptr();
+            if !sel.is_null() {
+                let ok1 = invoke1_bool(sel, "set_IsApply", false);
+                let ok2 = invoke1_bool(sel, "set_IsDecide", true);
+                if ok1 && ok2 {
+                    via = "UIWidget_MatchingSelect";
+                }
+            }
+        }
+    }
+    if via == "none" {
+        if invoke0(mm, "MatchEstablishCancel").is_some() {
+            via = "MatchEstablishCancel";
+        }
+    }
+    G_DECLINED_THIS_MATCH.store(true, Ordering::Relaxed);
+    G_DECLINE_TICK.store(G_TICK.load(Ordering::Relaxed), Ordering::Relaxed);
+    log_line(&format!("AUTO-DECLINE fired | reason={} | via={}", reason, via));
+}
+
+// ============================================================================
+// 5. Game Logic Thread Callback (Runs on UpdateBehavior, survives online!)
+// ============================================================================
+
+extern "C" fn on_update_behavior() {
+    let tick = G_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    if tick % 4 != 0 { return; }
+
+    unsafe {
+        let mm = get_singleton("app.MatchingManager");
+        if mm.is_null() { return; }
+
+        let phase = read_field_i32(mm, "Phase", 0);
+        let prev_phase = G_LAST_PHASE.swap(phase, Ordering::Relaxed);
+        if phase != prev_phase {
+            log_line(&format!("PHASE {} -> {}", prev_phase, phase));
+        }
+
+        // Phase 13..19: FG_ConnectWait .. FG_Intrusion, 38: AR_Confirm
+        let match_active = (phase >= 13 && phase <= 19) || phase == 38;
+        if !match_active {
+            G_DECLINED_THIS_MATCH.store(false, Ordering::Relaxed);
+            G_LOGGED_MATCH.store(false, Ordering::Relaxed);
+            if let Ok(mut guard) = G_STATE.lock() {
+                if let Some(st) = guard.as_mut() {
+                    if st.snap.active {
+                        st.snap.active = false;
+                        st.dirty_ui = true;
+                    }
+                    st.request_decline_now = false;
+                }
+            }
+            return;
+        }
+
+        // Read enemy member info from NetworkManager -> Session -> FGBattle
+        let nm = get_singleton("app.network.NetworkManager");
+        let mut snap = OpponentSnapshot {
+            active: true,
+            phase,
+            fighter_id: -1,
+            input_type: -1,
+            interface_type: 0,
+            platform_id: 0,
+            is_relayed: false,
+            win_count: 0,
+            lp_text: "读取中...".to_string(),
+            player_name: String::new(),
+            user_code: String::new(),
+            auto_declined: G_DECLINED_THIS_MATCH.load(Ordering::Relaxed),
+            decline_reason: String::new(),
+        };
+
+        if !nm.is_null() {
+            if let Some(sess_ret) = invoke0(nm, "get_Session") {
+                let sess = sess_ret.as_ptr();
+                if let Some(fg_ret) = invoke0(sess, "get_FGBattle") {
+                    let fg = fg_ret.as_ptr();
+                    if !fg.is_null() {
+                        if let Some(rel_ret) = invoke0(fg, "IsRelayedByServer") {
+                            snap.is_relayed = rel_ret.as_bool();
+                        }
+
+                        let mut enemy = invoke0(fg, "GetEnemyMemberInfo")
+                            .map(|r| r.as_ptr())
+                            .unwrap_or(ptr::null_mut());
+
+                        // Fallback: scan BattleMemberInfoList if GetEnemyMemberInfo is null
+                        if enemy.is_null() {
+                            let self_info = invoke0(fg, "get_SelfBattleMemberInfo")
+                                .map(|r| r.as_ptr())
+                                .unwrap_or(ptr::null_mut());
+                            let list = read_field_ptr(fg, "BattleMemberInfoList");
+                            if !list.is_null() {
+                                let cnt = invoke0(list, "get_Count").map(|r| r.as_i32()).unwrap_or(0);
+                                for i in 0..cnt.min(6) {
+                                    if let Some(item_ret) = invoke1_i32(list, "get_Item", i) {
+                                        let item = item_ret.as_ptr();
+                                        if !item.is_null() && item != self_info {
+                                            let is_join = invoke0(item, "get_IsJoin").map(|r| r.as_bool()).unwrap_or(false);
+                                            if is_join {
+                                                enemy = item;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !enemy.is_null() {
+                            let setting = read_field_ptr(enemy, "BattleSetting");
+                            let profile = read_field_ptr(enemy, "BattleProfile");
+                            if !setting.is_null() {
+                                let mut fid = read_field_i32(setting, "FighterId", -1);
+                                if fid <= 0 {
+                                    fid = read_field_i32(setting, "SelectedFighterId", -1);
+                                }
+                                snap.fighter_id = fid;
+                                snap.input_type = read_field_i32(setting, "InputType", -1);
+                            }
+                            if !profile.is_null() {
+                                let fid_str = read_field_ptr(profile, "FId");
+                                snap.player_name = read_system_string(fid_str);
+                                let sid = read_field_u32(profile, "ShortId", 0);
+                                if sid > 0 {
+                                    snap.user_code = sid.to_string();
+                                }
+                                snap.interface_type = read_field_i32(profile, "InterfaceType", 0);
+                                snap.platform_id = read_field_i32(profile, "PlatformId", 0);
+                                snap.win_count = read_field_i32(profile, "WinCount", 0);
+                                let lp_obj = read_field_ptr(profile, "LeaguePoint");
+                                if !lp_obj.is_null() {
+                                    snap.lp_text = parse_league_point_obj(lp_obj);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if snap.fighter_id > 0 && !G_LOGGED_MATCH.swap(true, Ordering::Relaxed) {
+            log_line(&format!(
+                "MATCH | phase={} | fighter={}({}) | input={} | net={} | relay={} | lp={} | player='{}' [{}]",
+                phase, fighter_cn_name(snap.fighter_id), snap.fighter_id,
+                snap.input_type, snap.interface_type, snap.is_relayed,
+                snap.lp_text, snap.player_name, snap.user_code
+            ));
+        }
+
+        // Evaluate auto-decline rules when on confirm popup (FG_Confirm=16 or AR_Confirm=38)
+        let mut do_decline_reason: Option<String> = None;
+        if let Ok(mut guard) = G_STATE.lock() {
+            if let Some(st) = guard.as_mut() {
+                if st.request_decline_now && (phase == 16 || phase == 38) {
+                    st.request_decline_now = false;
+                    do_decline_reason = Some("一键拉黑触发拒绝".to_string());
+                } else if st.cfg.enabled && (phase == 16 || phase == 38) && snap.fighter_id > 0 {
+                    if st.cfg.blocked_fighters.contains(&snap.fighter_id) {
+                        do_decline_reason = Some(format!("黑名单角色: {}", fighter_cn_name(snap.fighter_id)));
+                    } else if st.cfg.decline_modern && snap.input_type == 1 {
+                        do_decline_reason = Some("自动拒绝现代模式".to_string());
+                    } else if st.cfg.decline_wifi && snap.interface_type == 1 {
+                        do_decline_reason = Some("自动拒绝 Wi-Fi".to_string());
+                    } else if st.cfg.decline_relay && snap.is_relayed {
+                        do_decline_reason = Some("自动拒绝中继连接".to_string());
+                    } else if (!snap.user_code.is_empty() && st.cfg.blocked_players.contains(&snap.user_code.to_lowercase()))
+                        || (!snap.player_name.is_empty() && st.cfg.blocked_players.contains(&snap.player_name.to_lowercase()))
+                    {
+                        do_decline_reason = Some("黑名单玩家".to_string());
+                    }
+                }
+
+                if let Some(ref r) = do_decline_reason {
+                    snap.auto_declined = true;
+                    snap.decline_reason = r.clone();
+                }
+
+                st.snap = snap;
+                st.dirty_ui = true;
+            }
+        }
+
+        if let Some(reason) = do_decline_reason {
+            if !G_DECLINED_THIS_MATCH.load(Ordering::Relaxed) {
+                execute_decline(mm, &reason);
+            } else if tick - G_DECLINE_TICK.load(Ordering::Relaxed) == 28 {
+                let _ = invoke0(mm, "MatchEstablishCancel");
+                log_line("Fallback MatchEstablishCancel fired");
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 6. Native Win32 Topmost Big Chinese Opponent Card Window (Hidden until Match!)
+// ============================================================================
+
+const CARD_W: i32 = 580;
+const CARD_H: i32 = 300;
+
+// Button rectangles inside the card
+const BTN_BAN_FIGHTER: RECT = RECT { left: 20, top: 242, right: 200, bottom: 282 };
+const BTN_BAN_PLAYER: RECT = RECT { left: 212, top: 242, right: 382, bottom: 282 };
+const BTN_TOGGLE_MODERN: RECT = RECT { left: 394, top: 242, right: 560, bottom: 282 };
+
+fn pt_in_rect(x: i32, y: i32, r: &RECT) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+unsafe fn draw_button(hdc: HDC, font: HFONT, r: &RECT, bg: u32, border: u32, text: &str) {
+    let br_bg = CreateSolidBrush(bg);
+    let br_bd = CreateSolidBrush(border);
+    FillRect(hdc, r, br_bg);
+    FrameRect(hdc, r, br_bd);
+    DeleteObject(br_bg);
+    DeleteObject(br_bd);
+
+    SelectObject(hdc, font);
+    SetTextColor(hdc, rgb(255, 255, 255));
+    let mut tr = RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    let w = to_wide(text);
+    DrawTextW(hdc, w.as_ptr(), -1, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+unsafe fn draw_line(hdc: HDC, font: HFONT, x: i32, y: i32, w: i32, h: i32, color: u32, text: &str) {
+    SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    let mut r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    let ws = to_wide(text);
+    DrawTextW(hdc, ws.as_ptr(), -1, &mut r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+}
+
+extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_TIMER => {
+                let mut should_show = false;
+                let mut dirty = false;
+                if let Ok(mut guard) = G_STATE.lock() {
+                    if let Some(st) = guard.as_mut() {
+                        should_show = st.snap.active;
+                        dirty = st.dirty_ui;
+                        st.dirty_ui = false;
+                    }
+                }
+                static mut WAS_VISIBLE: bool = false;
+                if should_show && !WAS_VISIBLE {
+                    WAS_VISIBLE = true;
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    InvalidateRect(hwnd, ptr::null(), 1);
+                    UpdateWindow(hwnd);
+                } else if !should_show && WAS_VISIBLE {
+                    WAS_VISIBLE = false;
+                    ShowWindow(hwnd, SW_HIDE);
+                } else if should_show && dirty {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                if let Ok(mut guard) = G_STATE.lock() {
+                    if let Some(st) = guard.as_mut() {
+                        if pt_in_rect(x, y, &BTN_BAN_FIGHTER) && st.snap.fighter_id > 0 {
+                            let fid = st.snap.fighter_id;
+                            if st.cfg.blocked_fighters.contains(&fid) {
+                                st.cfg.blocked_fighters.remove(&fid);
+                                log_line(&format!("UI: Unbanned fighter {}", fid));
+                            } else {
+                                st.cfg.blocked_fighters.insert(fid);
+                                st.request_decline_now = true;
+                                log_line(&format!("UI: One-click banned fighter {}", fid));
+                            }
+                            save_config_file(&st.cfg);
+                            st.dirty_ui = true;
+                        } else if pt_in_rect(x, y, &BTN_BAN_PLAYER) {
+                            let key = if !st.snap.user_code.is_empty() {
+                                st.snap.user_code.to_lowercase()
+                            } else {
+                                st.snap.player_name.to_lowercase()
+                            };
+                            if !key.is_empty() {
+                                st.cfg.blocked_players.insert(key.clone());
+                                st.request_decline_now = true;
+                                save_config_file(&st.cfg);
+                                log_line(&format!("UI: One-click banned player {}", key));
+                                st.dirty_ui = true;
+                            }
+                        } else if pt_in_rect(x, y, &BTN_TOGGLE_MODERN) {
+                            st.cfg.decline_modern = !st.cfg.decline_modern;
+                            save_config_file(&st.cfg);
+                            log_line(&format!("UI: Toggle decline_modern={}", st.cfg.decline_modern));
+                            st.dirty_ui = true;
+                        }
+                    }
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
+                0
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                SetBkMode(hdc, TRANSPARENT);
+
+                let full = RECT { left: 0, top: 0, right: CARD_W, bottom: CARD_H };
+                let br_bg = CreateSolidBrush(rgb(18, 14, 32));
+                let br_border = CreateSolidBrush(rgb(175, 90, 255));
+                FillRect(hdc, &full, br_bg);
+                FrameRect(hdc, &full, br_border);
+                let inner = RECT { left: 2, top: 2, right: CARD_W - 2, bottom: CARD_H - 2 };
+                FrameRect(hdc, &inner, br_border);
+                DeleteObject(br_bg);
+                DeleteObject(br_border);
+
+                let font_name = to_wide("Microsoft YaHei UI");
+                let f_title = CreateFontW(-24, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_body = CreateFontW(-22, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_btn = CreateFontW(-16, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+
+                let (snap, is_f_banned, modern_on) = {
+                    let guard = G_STATE.lock().unwrap();
+                    if let Some(st) = guard.as_ref() {
+                        (
+                            st.snap.clone(),
+                            st.cfg.blocked_fighters.contains(&st.snap.fighter_id),
+                            st.cfg.decline_modern,
+                        )
+                    } else {
+                        (OpponentSnapshot::default(), false, true)
+                    }
+                };
+
+                let header = if snap.auto_declined {
+                    format!("已匹配到对手  >>> 自动拒绝中 ({}) <<<", snap.decline_reason)
+                } else {
+                    "已匹配到对手 - 战前情报卡".to_string()
+                };
+                draw_line(
+                    hdc, f_title, 20, 14, CARD_W - 40, 34,
+                    if snap.auto_declined { rgb(255, 110, 110) } else { rgb(140, 225, 255) },
+                    &header,
+                );
+
+                // Divider line
+                let div = RECT { left: 18, top: 52, right: CARD_W - 18, bottom: 54 };
+                let br_div = CreateSolidBrush(rgb(95, 55, 150));
+                FillRect(hdc, &div, br_div);
+                DeleteObject(br_div);
+
+                let f_text = if snap.fighter_id > 0 {
+                    format!(
+                        "对手角色：{}{}",
+                        fighter_cn_name(snap.fighter_id),
+                        if is_f_banned { "  [黑名单]" } else { "" }
+                    )
+                } else {
+                    "对手角色：正在读取对手数据...".to_string()
+                };
+                draw_line(
+                    hdc, f_body, 20, 64, CARD_W - 40, 32,
+                    if is_f_banned { rgb(255, 95, 95) } else { rgb(120, 255, 145) },
+                    &f_text,
+                );
+
+                let is_modern = snap.input_type == 1;
+                let c_text = format!(
+                    "操作模式：{}{}",
+                    input_cn_name(snap.input_type),
+                    if is_modern && modern_on { "  [自动拒绝]" } else { "" }
+                );
+                draw_line(
+                    hdc, f_body, 20, 100, CARD_W - 40, 32,
+                    if is_modern { rgb(255, 95, 95) } else { rgb(120, 255, 145) },
+                    &c_text,
+                );
+
+                let net_text = format!(
+                    "网络状态：{}  |  {}  |  {}",
+                    interface_cn_name(snap.interface_type),
+                    if snap.is_relayed { "中继 (Relay)" } else { "直连 (Direct)" },
+                    platform_name(snap.platform_id)
+                );
+                let net_col = if snap.interface_type == 1 || snap.is_relayed {
+                    rgb(255, 210, 90)
+                } else {
+                    rgb(120, 255, 145)
+                };
+                draw_line(hdc, f_body, 20, 136, CARD_W - 40, 32, net_col, &net_text);
+
+                let lp_text = if snap.win_count > 1 {
+                    format!("段位分：{}  ({}连胜)", snap.lp_text, snap.win_count)
+                } else {
+                    format!("段位分：{}", snap.lp_text)
+                };
+                draw_line(hdc, f_body, 20, 172, CARD_W - 40, 32, rgb(255, 230, 120), &lp_text);
+
+                let player_line = if !snap.player_name.is_empty() || !snap.user_code.is_empty() {
+                    format!("玩家信息：{}  [{}]", snap.player_name, snap.user_code)
+                } else {
+                    "玩家信息：等待档案包...".to_string()
+                };
+                draw_line(hdc, f_body, 20, 206, CARD_W - 40, 28, rgb(225, 225, 235), &player_line);
+
+                // Interactive One-Click Custom Ban Buttons
+                let btn1_txt = if is_f_banned { "取消 Ban 该角色" } else { "一键 Ban 该角色" };
+                draw_button(
+                    hdc, f_btn, &BTN_BAN_FIGHTER,
+                    if is_f_banned { rgb(60, 110, 60) } else { rgb(150, 45, 55) },
+                    rgb(220, 140, 255), btn1_txt,
+                );
+                draw_button(
+                    hdc, f_btn, &BTN_BAN_PLAYER,
+                    rgb(125, 55, 115), rgb(220, 140, 255), "一键拉黑该玩家",
+                );
+                let btn3_txt = if modern_on { "自动拒现代: 开" } else { "自动拒现代: 关" };
+                draw_button(
+                    hdc, f_btn, &BTN_TOGGLE_MODERN,
+                    if modern_on { rgb(55, 110, 150) } else { rgb(75, 75, 85) },
+                    rgb(140, 220, 255), btn3_txt,
+                );
+
+                DeleteObject(f_title);
+                DeleteObject(f_body);
+                DeleteObject(f_btn);
+                EndPaint(hwnd, &ps);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+fn spawn_card_ui_thread() {
+    thread::spawn(|| unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let cls_name = to_wide("SF6OpponentCardOverlayClass");
+        let wnd_name = to_wide("SF6 Opponent Card");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: 0x0003, // CS_HREDRAW | CS_VREDRAW
+            lpfnWndProc: card_wnd_proc,
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: ptr::null_mut(),
+            hCursor: LoadCursorW(ptr::null_mut(), 32512 as *const u16),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: cls_name.as_ptr(),
+            hIconSm: ptr::null_mut(),
+        };
+        RegisterClassExW(&wc);
+
+        let screen_w = GetSystemMetrics(0); // SM_CXSCREEN
+        let x = ((screen_w - CARD_W) / 2).max(40);
+        let y = 70;
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+            cls_name.as_ptr(),
+            wnd_name.as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            CARD_W,
+            CARD_H,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            log_line("ERROR: CreateWindowExW failed");
+            return;
+        }
+        SetLayeredWindowAttributes(hwnd, 0, 238, LWA_ALPHA);
+        SetTimer(hwnd, 1, 50, ptr::null()); // 20Hz UI sync
+        log_line("Native Win32 Opponent Card window created (hidden until match found)");
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+// ============================================================================
+// 7. REFramework Native Plugin Entry Points
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn reframework_plugin_required_version(version: *mut REFrameworkPluginVersion) {
+    unsafe {
+        if !version.is_null() {
+            (*version).major = 1;
+            (*version).minor = 4;
+            (*version).patch = 0;
+            (*version).game_name = b"SF6\0".as_ptr() as *const c_char;
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn reframework_plugin_initialize(param: *const REFrameworkPluginInitializeParam) -> bool {
+    unsafe {
+        if param.is_null() || (*param).sdk.is_null() || (*param).functions.is_null() {
+            return false;
+        }
+        G_SDK = (*param).sdk;
+
+        let cfg = load_config_file();
+        if let Ok(mut guard) = G_STATE.lock() {
+            *guard = Some(SharedState {
+                snap: OpponentSnapshot::default(),
+                cfg,
+                dirty_ui: false,
+                request_decline_now: false,
+            });
+        }
+
+        log_line("=== SF6 Match Filter Native DLL Plugin Initialized ===");
+        spawn_card_ui_thread();
+
+        let entry = CString::new("UpdateBehavior").unwrap();
+        let ok = ((*(*param).functions).on_pre_application_entry)(entry.as_ptr(), on_update_behavior);
+        log_line(&format!("Registered UpdateBehavior callback: {}", ok));
+        true
+    }
+}
