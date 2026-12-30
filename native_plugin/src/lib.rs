@@ -1058,16 +1058,17 @@ extern "C" fn on_update_behavior() {
 // ============================================================================
 
 const CARD_W: i32 = 780;
-const CARD_H: i32 = 362;
+const CARD_H: i32 = 366;
 
 const HEADER_RECT: RECT = RECT { left: 0, top: 0, right: CARD_W, bottom: 50 };
 const BTN_BAN_FIGHTER: RECT = RECT { left: 226, top: 292, right: 400, bottom: 332 };
 const BTN_BAN_PLAYER: RECT = RECT { left: 412, top: 292, right: 582, bottom: 332 };
 const BTN_TOGGLE_MODERN: RECT = RECT { left: 594, top: 292, right: 762, bottom: 332 };
-const WATERMARK_RECT: RECT = RECT { left: 580, top: 336, right: 764, bottom: 356 };
+const WATERMARK_RECT: RECT = RECT { left: 710, top: 337, right: 764, bottom: 361 };
 
 static G_HOVER_BTN: AtomicI32 = AtomicI32::new(0);
 static mut G_BG_IMAGE: *mut c_void = ptr::null_mut();
+static mut G_AVATAR_IMAGE: *mut c_void = ptr::null_mut();
 static mut G_PORTRAIT_IMAGE: *mut c_void = ptr::null_mut();
 static mut G_PORTRAIT_FIGHTER_ID: i32 = -1;
 
@@ -1092,14 +1093,26 @@ unsafe fn gdip_draw_rect(gp: *mut c_void, x: i32, y: i32, w: i32, h: i32, color:
 }
 
 unsafe fn ensure_bg_loaded() {
-    if !G_BG_IMAGE.is_null() { return; }
-    let mut p = data_dir();
-    p.push("bg.png");
-    if p.exists() {
-        let w = to_wide(&p.to_string_lossy());
-        let mut img: *mut c_void = ptr::null_mut();
-        if GdipLoadImageFromFile(w.as_ptr(), &mut img) == 0 && !img.is_null() {
-            G_BG_IMAGE = img;
+    if G_BG_IMAGE.is_null() {
+        let mut p = data_dir();
+        p.push("bg.png");
+        if p.exists() {
+            let w = to_wide(&p.to_string_lossy());
+            let mut img: *mut c_void = ptr::null_mut();
+            if GdipLoadImageFromFile(w.as_ptr(), &mut img) == 0 && !img.is_null() {
+                G_BG_IMAGE = img;
+            }
+        }
+    }
+    if G_AVATAR_IMAGE.is_null() {
+        let mut p = data_dir();
+        p.push("avatar.png");
+        if p.exists() {
+            let w = to_wide(&p.to_string_lossy());
+            let mut img: *mut c_void = ptr::null_mut();
+            if GdipLoadImageFromFile(w.as_ptr(), &mut img) == 0 && !img.is_null() {
+                G_AVATAR_IMAGE = img;
+            }
         }
     }
 }
@@ -1453,8 +1466,11 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     };
                     draw_glass_button(hdc, gp, f_btn, &BTN_TOGGLE_MODERN, btn3_bg, argb(240, 150, 220, 255), btn3_txt);
 
-                    // Subtle corner watermark
-                    draw_text_rect(hdc, f_wm, &WATERMARK_RECT, rgb(225, 190, 225), DT_RIGHT | DT_VCENTER | DT_SINGLELINE, "by 黑猫");
+                    // Subtle corner watermark with circular Ruri Gokou (Kuroneko) avatar
+                    if !G_AVATAR_IMAGE.is_null() {
+                        GdipDrawImageRectI(gp, G_AVATAR_IMAGE, 686, 338, 22, 22);
+                    }
+                    draw_text_rect(hdc, f_wm, &WATERMARK_RECT, rgb(235, 200, 235), DT_RIGHT | DT_VCENTER | DT_SINGLELINE, "by 黑猫");
 
                     // Outer sakura-pink neon border
                     gdip_draw_rect(gp, 1, 1, CARD_W - 2, CARD_H - 2, argb(240, 240, 145, 205), 2.5);
