@@ -1,41 +1,60 @@
-# SF6 Match Filter & Custom Ban (REFramework Lua)
+# SF6 Match Filter & Opponent Card (Native REFramework Plugin)
 
-A lightweight, open-source **REFramework** Lua plugin for *Street Fighter 6* (PC) that previews opponent matchmaking details before you accept a match and automatically declines customizable character, control-type, connection-route, or player blacklists using native game confirmation flows.
+*by 黑猫*
+
+A zero-dependency **Rust native REFramework plugin** (`.dll`) for *Street Fighter 6* (PC) that displays a zero-flicker, customizable Win32 + GDI+ opponent preview card during matchmaking confirmation and automatically declines blacklisted characters, Modern controls, Wi-Fi, relayed routes, or specific players using native confirmation flows.
+
+> **Why Native DLL instead of Lua?**  
+> REFramework for *Street Fighter 6* automatically unloads all `autorun/*.lua` scripts when an online match is detected (`Online match detected. Existing scripts have been unloaded.`). Native C-ABI plugins placed in `reframework/plugins/` stay active throughout online matchmaking and confirmation.
+
+![SF6 Opponent Card Preview](assets/preview.png)
 
 ## Features
 
-- **Pre-Accept Match Preview Overlay**: Reads opponent Fighter, Player Name, User Code, Control Type (Classic / Modern / Dynamic), and Direct/Relay status directly from `app.network.FGBattleSession:GetEnemyMemberInfo()` during matchmaking confirmation (`FG_Confirm`).
-- **Auto-Decline Filters**:
-  - **Custom Character Ban List**: Check any character in the roster (Jamie ID `3` is enabled by default).
-  - **Auto-Decline Modern Controls**: Enabled by default; toggleable in menu.
-  - **Auto-Decline Relayed Connections**: Optional toggle.
-  - **Custom Player Ban List**: Block specific opponents by Player Name or User Code.
-- **One-Click Custom Ban**:
-  - Click **One-Click Ban [Fighter]** or **One-Click Ban Player** directly on the floating preview overlay (or from the REFramework menu for the last seen opponent).
-  - Immediately saves to `config.json` and declines the active confirmation popup if currently matching.
-- **Zero Rage-Quit Penalty**: Uses the game's native `UIWidget_MatchingSelect` (`IsApply = false`, `IsDecide = true`) with `MatchingManager:MatchEstablishCancel()` fallback before entering the match.
+- **Pre-Accept Opponent Card Overlay (Zero-Flicker)**
+  - Completely hidden during training, menus, and battles; automatically pops up only when a match is found and hides the instant you accept or cancel.
+  - Native Win32 + GDI+ double-buffered rendering with `WS_EX_NOACTIVATE` (never steals controller/keyboard focus).
+  - Displays **Fighter (with official portrait)**, **Controls (Classic / Modern / Dynamic)**, **Network (Wired / Wi-Fi, Direct / Relay, Platform)**, **Rank Points (LP / MR & Win Streak)**, and **Player Name / User Code**.
+  - Draggable header bar and custom wallpaper background (`bg.png`).
+- **Auto-Decline Filters (Zero Rage-Quit Penalty)**
+  - Uses native `UIWidget_MatchingSelect` (`IsApply = false`, `IsDecide = true`) with `MatchingManager:MatchEstablishCancel()` fallback before entering the match.
+  - Supports custom **Character Ban List** (Jamie `ID 21` banned by default), **Auto-Decline Modern Controls** (enabled by default), **Auto-Decline Wi-Fi**, **Auto-Decline Relay**, and **Custom Player Ban List**.
+- **One-Click Custom Ban**
+  - Click **一键 Ban 该角色** (One-Click Ban Fighter), **一键拉黑该玩家** (One-Click Ban Player), or **自动拒现代：开/关** directly on the popup card. Changes take effect immediately and persist to `plugin_config.ini`.
 
 ## Installation
 
 1. Install [REFramework](https://github.com/praydog/REFramework) for *Street Fighter 6* (`dinput8.dll` placed next to `StreetFighter6.exe`).
-2. Copy `reframework/autorun/sf6_dodge_jamie.lua` into your game folder:
+2. Copy `sf6_match_filter.dll` into:
    ```text
-   <Street Fighter 6>/reframework/autorun/sf6_dodge_jamie.lua
+   <Street Fighter 6>/reframework/plugins/sf6_match_filter.dll
    ```
-3. Launch the game and enable **Match Confirmation** in Street Fighter 6's matchmaking settings.
-4. Press `Insert` to open the REFramework menu -> **Script Generated UI** -> **SF6 Match Filter & Custom Ban (v1.1)**.
+3. *(Optional)* Customize card visuals in `<Street Fighter 6>/reframework/data/dodge_jamie/`:
+   - `bg.png`: Custom background image (`780x362` recommended).
+   - `portraits_v2/<fighter_id>.png`: Fighter portrait PNGs mapped by SF6 internal `esf` ID (`1=Ryu`, `2=Luke`, `5=Manon`, `9=Cammy`, `10=Ken`, `21=Jamie`, etc.).
+4. Enable **Match Confirmation** in Street Fighter 6's matchmaking settings and launch the game (Borderless Windowed mode recommended for topmost overlay).
+
+## Build from Source (Zero External Crates)
+
+Requires only `rustc` (`x86_64-pc-windows-msvc`):
+
+```powershell
+rustc --crate-type=cdylib -O native_plugin/src/lib.rs -o sf6_match_filter.dll
+```
 
 ## Configuration
 
-Settings and ban lists are automatically saved to:
-```text
-<Street Fighter 6>/reframework/data/dodge_jamie/config.json
-```
-Match decline logs are written to:
-```text
-<Street Fighter 6>/reframework/data/dodge_jamie/match_history.log
+Automatically generated at `<Street Fighter 6>/reframework/data/dodge_jamie/plugin_config.ini`:
+
+```ini
+enabled=true
+decline_modern=true
+decline_wifi=false
+decline_relay=false
+blocked_fighters=21
+blocked_players=
 ```
 
 ## License
 
-MIT License. Provided as-is for educational and local REFramework scripting reference.
+MIT License. See [LICENSE](LICENSE) for details.

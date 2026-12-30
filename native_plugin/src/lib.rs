@@ -1058,12 +1058,13 @@ extern "C" fn on_update_behavior() {
 // ============================================================================
 
 const CARD_W: i32 = 780;
-const CARD_H: i32 = 350;
+const CARD_H: i32 = 362;
 
 const HEADER_RECT: RECT = RECT { left: 0, top: 0, right: CARD_W, bottom: 50 };
-const BTN_BAN_FIGHTER: RECT = RECT { left: 226, top: 294, right: 400, bottom: 334 };
-const BTN_BAN_PLAYER: RECT = RECT { left: 412, top: 294, right: 582, bottom: 334 };
-const BTN_TOGGLE_MODERN: RECT = RECT { left: 594, top: 294, right: 762, bottom: 334 };
+const BTN_BAN_FIGHTER: RECT = RECT { left: 226, top: 292, right: 400, bottom: 332 };
+const BTN_BAN_PLAYER: RECT = RECT { left: 412, top: 292, right: 582, bottom: 332 };
+const BTN_TOGGLE_MODERN: RECT = RECT { left: 594, top: 292, right: 762, bottom: 332 };
+const WATERMARK_RECT: RECT = RECT { left: 580, top: 336, right: 764, bottom: 356 };
 
 static G_HOVER_BTN: AtomicI32 = AtomicI32::new(0);
 static mut G_BG_IMAGE: *mut c_void = ptr::null_mut();
@@ -1327,6 +1328,7 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 let f_value = CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
                 let f_player = CreateFontW(-15, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
                 let f_btn = CreateFontW(-14, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+                let f_wm = CreateFontW(-13, 0, 0, 0, 500, 1, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
 
                 // Header Title & Status Badge
                 let r_title = RECT { left: 20, top: 6, right: 520, bottom: 44 };
@@ -1451,6 +1453,9 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     };
                     draw_glass_button(hdc, gp, f_btn, &BTN_TOGGLE_MODERN, btn3_bg, argb(240, 150, 220, 255), btn3_txt);
 
+                    // Subtle corner watermark
+                    draw_text_rect(hdc, f_wm, &WATERMARK_RECT, rgb(225, 190, 225), DT_RIGHT | DT_VCENTER | DT_SINGLELINE, "by 黑猫");
+
                     // Outer sakura-pink neon border
                     gdip_draw_rect(gp, 1, 1, CARD_W - 2, CARD_H - 2, argb(240, 240, 145, 205), 2.5);
                     GdipDeleteGraphics(gp);
@@ -1464,6 +1469,7 @@ extern "system" fn card_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 DeleteObject(f_value);
                 DeleteObject(f_player);
                 DeleteObject(f_btn);
+                DeleteObject(f_wm);
                 SelectObject(hdc, old_bmp);
                 DeleteObject(bmp);
                 DeleteDC(hdc);
