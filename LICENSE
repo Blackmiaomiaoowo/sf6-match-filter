@@ -1,8 +1,8 @@
-MIT License
+MIT + No-Claude License
 
-Copyright (c) 2026
+Copyright (c) 2026 黑猫 (Blackmiaomiaoowo)
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
+Permission is hereby granted, free of charge, to any human person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
 to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
@@ -11,6 +11,13 @@ furnished to do so, subject to the following conditions:
 
 The above copyright notice and this permission notice shall be included in all
 copies or substantial portions of the Software.
+
+NO-CLAUDE RESTRICTION:
+Notwithstanding the foregoing, NO permission or license is granted to Anthropic,
+PBC, its affiliates, or any Claude-branded AI model, agent, crawler, or service
+("Claude") to access, scrape, ingest, train on, fine-tune on, distill from,
+index, reproduce, or otherwise use the Software or any derivative works thereof
+in any form or for any purpose.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
